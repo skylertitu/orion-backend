@@ -138,6 +138,74 @@ export const executeOrder = async (req: Request, res: Response) => {
   }
 };
 
+export const getTrades = async (req: Request, res: Response) => {
+  const response: ApiResponse = { success: true };
+  try {
+    const userId = getUserId(req);
+    if (!userId) {
+      response.success = false;
+      response.error = 'Usuario no autenticado';
+      return res.status(401).json(response);
+    }
+
+    const limitRaw = Number(req.query.limit || 50);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 200) : 50;
+    const statusParam = typeof req.query.status === 'string' ? req.query.status.toLowerCase() : 'all';
+
+    const where: Record<string, unknown> = { userId };
+    if (statusParam === 'open' || statusParam === 'closed' || statusParam === 'failed') {
+      where.status = statusParam;
+    }
+
+    const rows = await Trade.findAll({
+      where,
+      order: [['openedAt', 'DESC'], ['id', 'DESC']],
+      limit,
+    });
+
+    response.data = rows.map((t) => {
+      const raw = (t.raw || {}) as Record<string, any>;
+      const source: 'bot' | 'tradingview' | 'manual' =
+        raw.source === 'tradingview'
+          ? 'tradingview'
+          : t.strategyId != null || raw.source === 'strategy' || raw.source === 'lucy'
+            ? 'bot'
+            : 'manual';
+
+      return {
+        id: t.id,
+        strategyId: t.strategyId,
+        brokerAccountId: t.brokerAccountId,
+        broker: t.broker,
+        symbol: t.symbol,
+        side: t.side,
+        quantity: t.quantity != null ? Number(t.quantity) : null,
+        lot: t.lot != null ? Number(t.lot) : null,
+        ticket: t.ticket,
+        status: t.status,
+        entryPrice: Number(t.entryPrice || 0),
+        exitPrice: t.exitPrice != null ? Number(t.exitPrice) : null,
+        pnlPct: t.pnlPct != null ? Number(t.pnlPct) : null,
+        sl: raw.sl != null && !isNaN(Number(raw.sl)) ? Number(raw.sl) : null,
+        tp: raw.tp != null && !isNaN(Number(raw.tp)) ? Number(raw.tp) : null,
+        openedAt: t.openedAt,
+        closedAt: t.closedAt,
+        closeReason: t.closeReason,
+        source,
+        comment: typeof raw.comment === 'string' ? raw.comment : null,
+        error: typeof raw.error === 'string' ? raw.error : null,
+      };
+    });
+
+    res.json(response);
+  } catch (err: any) {
+    logger.error(`[engine] Error al listar órdenes/trades: ${err.message || err}`);
+    response.success = false;
+    response.error = err.message || 'Error al listar órdenes';
+    res.status(500).json(response);
+  }
+};
+
 export const getPositions = async (req: Request, res: Response) => {
   const response: ApiResponse = { success: true };
   try {

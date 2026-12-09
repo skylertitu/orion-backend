@@ -31,3 +31,19 @@ export const adminLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
+
+export const webhookLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  message: { success: false, error: 'Demasiadas alertas de webhook. Intenta en un minuto.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+export const globalApiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 300,
+  message: { success: false, error: 'Límite de peticiones excedido. Intenta en un momento.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});

@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { brokerAccountService } from '../services/brokerAccount.service';
+import { isStaffRole } from '../utils/roles';
 import { ApiResponse } from '../types';
 
 function getTokenUser(req: Request) {
@@ -49,9 +50,15 @@ export const getBrokerAccount = async (req: Request, res: Response) => {
 export const createBrokerAccount = async (req: Request, res: Response) => {
   const response: ApiResponse = { success: true };
   try {
+    const tokenUser = getTokenUser(req);
     const { userId } = req.body;
     if (!assertOwner(req, Number(userId), res)) return;
-    response.data = await brokerAccountService.createAccount(req.body);
+    const payload = { ...req.body };
+    if (!isStaffRole(tokenUser?.role)) {
+      payload.meta = { ...(payload.meta || {}), executionMode: 'live' };
+      payload.environment = 'mainnet';
+    }
+    response.data = await brokerAccountService.createAccount(payload);
     res.status(201).json(response);
   } catch (err: any) {
     response.success = false;
@@ -124,10 +131,16 @@ export const setPrimaryBrokerAccount = async (req: Request, res: Response) => {
 export const setBrokerAccountMode = async (req: Request, res: Response) => {
   const response: ApiResponse = { success: true };
   try {
+    const tokenUser = getTokenUser(req);
     const userId = Number(req.params.userId);
     const accountId = Number(req.params.id);
     if (!assertOwner(req, userId, res)) return;
     const mode = req.body?.mode === 'live' ? 'live' : 'demo';
+    if (!isStaffRole(tokenUser?.role) && mode === 'demo') {
+      response.success = false;
+      response.error = 'El modo DEMO es exclusivo de administración. Las cuentas de usuario operan siempre en REAL.';
+      return res.status(403).json(response);
+    }
     response.data = await brokerAccountService.setExecutionMode(userId, accountId, mode);
     response.message =
       mode === 'live'

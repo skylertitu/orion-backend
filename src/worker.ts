@@ -41,14 +41,23 @@ async function bootstrapWorker() {
     const workerAllowed = process.env.WORKER_ENABLED !== 'false';
     const flagOn = await isModuleEnabled('worker');
 
-    if (workerAllowed && flagOn && !isPausedByRiskSync()) {
+    if (workerAllowed) {
       worker.start();
-      workerLogger.info('[Worker] Bucle de trading activo.');
-    } else {
-      workerLogger.warn(
-        '[Worker] En espera (deshabilitado en variables de entorno, control de administración o pausado por riesgo).'
+      workerLogger.info(
+        flagOn && !isPausedByRiskSync()
+          ? '[Worker 24/7] Bucle de trading automático activo.'
+          : '[Worker 24/7] Iniciado en modo vigilancia (en espera de habilitación de módulo/riesgo).'
       );
+    } else {
+      workerLogger.warn('[Worker] Deshabilitado explícitamente por WORKER_ENABLED=false.');
     }
+
+    process.on('unhandledRejection', (reason) => {
+      workerLogger.error(`[Worker 24/7] UnhandledRejection capturado (proceso sigue activo): ${reason}`);
+    });
+    process.on('uncaughtException', (err) => {
+      workerLogger.error(`[Worker 24/7] UncaughtException capturado: ${err.message}`);
+    });
 
     // Graceful shutdown
     const shutdown = async (signal: string) => {

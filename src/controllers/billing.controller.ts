@@ -10,6 +10,7 @@ import {
   isStripeConfigured,
   stripePriceIdForPlan,
   applyCheckoutSessionPaid,
+  handleSubscriptionEnded,
 } from '../services/billing.service';
 import { logger } from '../utils/logger';
 import Stripe from 'stripe';
@@ -128,6 +129,12 @@ export async function createCheckoutSession(req: Request, res: Response) {
         userId: String(userId),
         plan,
         planRequestId: String(interest.id),
+      },
+      subscription_data: {
+        metadata: {
+          userId: String(userId),
+          plan,
+        },
       },
     });
 
@@ -338,6 +345,32 @@ export async function stripeWebhook(req: Request, res: Response) {
       const session = event.data.object as Stripe.Checkout.Session;
       if (session.payment_status === 'paid' || session.status === 'complete') {
         await applyCheckoutSessionPaid(session);
+      }
+    } else if (event.type === 'customer.subscription.deleted') {
+      const sub = event.data.object as Stripe.Subscription;
+      await handleSubscriptionEnded({
+        userId: Number(sub.metadata?.userId || 0) || undefined,
+        stripeCustomerId: typeof sub.customer === 'string' ? sub.customer : sub.customer?.id,
+        reason: 'stripe:customer.subscription.deleted',
+      });
+    } else if (event.type === 'customer.subscription.updated') {
+      const sub = event.data.object as Stripe.Subscription;
+      const inactiveStatuses = new Set(['canceled', 'unpaid', 'incomplete_expired', 'past_due']);
+      if (inactiveStatuses.has(sub.status)) {
+        await handleSubscriptionEnded({
+          userId: Number(sub.metadata?.userId || 0) || undefined,
+          stripeCustomerId: typeof sub.customer === 'string' ? sub.customer : sub.customer?.id,
+          reason: `stripe:subscription.${sub.status}`,
+        });
+      }
+    } else if (event.type === 'invoice.payment_failed') {
+      const invoice = event.data.object as Stripe.Invoice;
+      if (invoice.attempt_count && invoice.attempt_count >= 3) {
+        await handleSubscriptionEnded({
+          customerEmail: invoice.customer_email,
+          stripeCustomerId: typeof invoice.customer === 'string' ? invoice.customer : invoice.customer?.id,
+          reason: 'stripe:invoice.payment_failed',
+        });
       }
     }
     res.json({ received: true });

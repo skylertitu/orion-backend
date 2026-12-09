@@ -1,18 +1,41 @@
 import { Request, Response } from 'express';
-import { createHmac, randomBytes } from 'crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import User from '../models/User';
 import BrokerAccount from '../models/BrokerAccount';
 import Signal from '../models/Signal';
+import Trade from '../models/Trade';
 import IntegrationSecret from '../models/IntegrationSecret';
 import { tradingEngine } from '../engine/TradingEngine';
 import { logger } from '../utils/logger';
 import { ApiResponse } from '../types';
 import { BrokerId, UnifiedOrder } from '../engine/engine.types';
+import { hasCapability } from '../config/plans';
+import { isModuleEnabled } from '../services/systemControl.service';
+import { isPausedByRiskSync } from '../services/risk.service';
 
-const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || process.env.JWT_SECRET || 'orion_default_key_2024';
+function getWebhookSigningKey(): string {
+  const key = (process.env.ENCRYPTION_KEY || process.env.JWT_SECRET || '').trim();
+  if (!key) {
+    throw new Error('ENCRYPTION_KEY o JWT_SECRET requerido para firmar tokens de webhook');
+  }
+  return key;
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
 
 export function getDeterministicToken(userId: number): string {
-  return 'otv_' + createHmac('sha256', ENCRYPTION_KEY).update(`tradingview_user_${userId}`).digest('hex').slice(0, 24);
+  return (
+    'otv_' +
+    createHmac('sha256', getWebhookSigningKey())
+      .update(`tradingview_user_${userId}`)
+      .digest('hex')
+      .slice(0, 24)
+  );
 }
 
 /**
@@ -139,7 +162,7 @@ export const handleTradingViewWebhook = async (req: Request, res: Response) => {
       // Probar si coincide con el token determinístico de algún usuario
       const users = await User.findAll({ attributes: ['id'] });
       for (const u of users) {
-        if (getDeterministicToken(u.id) === secret) {
+        if (safeEqual(getDeterministicToken(u.id), secret)) {
           userId = u.id;
           break;
         }
@@ -153,6 +176,32 @@ export const handleTradingViewWebhook = async (req: Request, res: Response) => {
     const user = await User.findByPk(userId);
     if (!user || user.blocked) {
       return res.status(403).json({ success: false, error: 'Usuario bloqueado o no encontrado' });
+    }
+
+    // Validar suscripción/plan activo para trading automático 24/7 vía webhook
+    const hasAutoAccess =
+      hasCapability(user.role, user.plan, 'strategies_auto') ||
+      hasCapability(user.role, user.plan, 'manual_orders');
+    if (!hasAutoAccess) {
+      logger.warn(`[webhook] Alerta rechazada para user=${user.id}: plan sin permiso de trading automático (${user.plan || 'free'})`);
+      return res.status(403).json({
+        success: false,
+        error: 'Tu plan actual no incluye ejecución automática 24/7 o la suscripción fue cancelada.',
+      });
+    }
+
+    if (isPausedByRiskSync()) {
+      return res.status(503).json({
+        success: false,
+        error: 'Ejecución pausada temporalmente por el motor de riesgo.',
+      });
+    }
+
+    if (!(await isModuleEnabled('trading'))) {
+      return res.status(503).json({
+        success: false,
+        error: 'El módulo de trading está desactivado temporalmente por administración.',
+      });
     }
 
     // Normalizar campos del payload
@@ -214,6 +263,33 @@ export const handleTradingViewWebhook = async (req: Request, res: Response) => {
     };
 
     const orderResult = await tradingEngine.execute(orderPayload);
+
+    // Persistir la orden automática de TradingView en la tabla trades
+    await Trade.create({
+      userId: user.id,
+      strategyId: null,
+      brokerAccountId: orderResult.brokerAccountId ?? activeAccount?.id ?? null,
+      broker,
+      symbol: rawSymbol,
+      side,
+      quantity: broker === 'mt5' ? null : finalQty,
+      lot: broker === 'mt5' ? finalLot : null,
+      ticket: orderResult.ticket != null ? String(orderResult.ticket) : null,
+      status: orderResult.success ? 'open' : 'failed',
+      entryPrice: orderResult.executedPrice || 0,
+      openedAt: new Date(),
+      closeReason: orderResult.success ? null : (orderResult.error || 'rejected').slice(0, 80),
+      raw: {
+        ...(orderResult.raw || {}),
+        source: 'tradingview',
+        comment,
+        sl: payload.sl ? Number(payload.sl) : null,
+        tp: payload.tp ? Number(payload.tp) : null,
+        error: orderResult.error || null,
+      },
+    }).catch((err) => {
+      logger.warn(`[webhook] No se pudo persistir Trade: ${err.message}`);
+    });
 
     // Registrar señal en base de datos
     await Signal.create({

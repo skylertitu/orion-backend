@@ -23,8 +23,11 @@ import { ensureSystemControls, isModuleEnabled } from './services/systemControl.
 import { ensureRiskSettings, isPausedByRiskSync } from './services/risk.service';
 import { setupMarketWs } from './routes/marketWs';
 import { stripeWebhook } from './controllers/billing.controller';
+import { globalApiLimiter } from './middlewares/rateLimiter';
 
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3008;
 
 app.use(helmet({
@@ -78,12 +81,12 @@ if (process.env.NODE_ENV !== 'production') {
 }
 
 // Rutas API v1 (nuevo contrato)
-app.use('/api/v1', routes);
-app.use('/api/v1/worker', workerRoutes);
+app.use('/api/v1', globalApiLimiter, routes);
+app.use('/api/v1/worker', globalApiLimiter, workerRoutes);
 
 // Rutas heredadas /api (retrocompatibilidad)
-app.use('/api', routes);
-app.use('/api/worker', workerRoutes);
+app.use('/api', globalApiLimiter, routes);
+app.use('/api/worker', globalApiLimiter, workerRoutes);
 
 const workerCycleSeconds = parseInt(process.env.WORKER_CYCLE_SECONDS || '30', 10);
 const tradingWorker = new TradingWorker(workerCycleSeconds);
@@ -113,15 +116,15 @@ const start = async () => {
 
       if (process.env.WORKER_STANDALONE === 'true') {
         logger.info('[TradingWorker] Modo autónomo activado (WORKER_STANDALONE=true). El worker corre en su propio proceso.');
-      } else {
-        const workerAllowed = process.env.WORKER_ENABLED !== 'false';
+      } else if (process.env.WORKER_ENABLED !== 'false') {
+        tradingWorker.start();
         void isModuleEnabled('worker').then((flagOn) => {
-          if (workerAllowed && flagOn && !isPausedByRiskSync()) {
-            tradingWorker.start();
-          } else {
-            logger.info('[TradingWorker] Deshabilitado por entorno, control de admin o pausa de riesgo');
+          if (!flagOn || isPausedByRiskSync()) {
+            logger.info('[TradingWorker] Puente 24/7 en vigilancia (módulo worker deshabilitado o pausado por riesgo; retomará automáticamente al reactivarse)');
           }
         });
+      } else {
+        logger.info('[TradingWorker] Deshabilitado por WORKER_ENABLED=false');
       }
 
       if (process.env.MT_ENABLED === 'true') {
@@ -163,6 +166,9 @@ const start = async () => {
 
     process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
     process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+    process.on('unhandledRejection', (reason) => {
+      logger.error(`[Server 24/7] UnhandledRejection capturado: ${reason}`);
+    });
 
     server.on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {

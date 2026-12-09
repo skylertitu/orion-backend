@@ -6,6 +6,7 @@ import { tradingLimiter } from '../middlewares/rateLimiter';
 import {
   getBrokers,
   executeOrder,
+  getTrades,
   getPositions,
   closePosition,
   closeAllPositions,
@@ -37,6 +38,12 @@ router.post(
   executeOrder
 );
 router.get(
+  '/trades',
+  authMiddleware,
+  requireModule('trading'),
+  getTrades
+);
+router.get(
   '/positions',
   authMiddleware,
   requireModule('trading'),
@@ -55,6 +62,7 @@ router.patch(
   authMiddleware,
   requireModule('trading'),
   requireCapability('manual_orders'),
+  tradingLimiter,
   modifyPosition
 );
 router.post(
@@ -62,6 +70,7 @@ router.post(
   authMiddleware,
   requireModule('trading'),
   requireCapability('manual_orders'),
+  tradingLimiter,
   closeAllPositions
 );
 router.post(

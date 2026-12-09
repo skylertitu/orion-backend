@@ -4,6 +4,8 @@ import Strategy from '../models/Strategy';
 import { User } from '../models';
 import { workerLogger } from '../utils/logger';
 import { isPausedByRiskSync } from '../services/risk.service';
+import { isModuleEnabled } from '../services/systemControl.service';
+import { hasCapability } from '../config/plans';
 import { StrategyConfig as EngineConfig } from './StrategyEngine';
 import { StrategyState, WorkerStatus } from './StrategyState';
 import { positionReconciler, PositionReconciler } from './PositionReconciler';
@@ -31,6 +33,8 @@ export class TradingWorker {
   private intervalId: ReturnType<typeof setInterval> | null = null;
   private cycleMs: number;
   private running = false;
+  private cycleInProgress = false;
+  private wsListenersBound = false;
   private cycleCount = 0;
   private lastCycleAt: string | null = null;
   private startTime = 0;
@@ -43,7 +47,7 @@ export class TradingWorker {
   private runner: StrategyRunner;
 
   constructor(cycleSeconds = 30) {
-    this.cycleMs = cycleSeconds * 1000;
+    this.cycleMs = Math.max(5000, cycleSeconds * 1000);
     this.reconciler = positionReconciler;
     this.executor = orderExecutor;
     this.runner = new StrategyRunner(this.executor);
@@ -54,24 +58,36 @@ export class TradingWorker {
       workerLogger.warn('Ya está corriendo.');
       return;
     }
-    if (isPausedByRiskSync()) {
-      workerLogger.warn('No arranca: pausado por motor de riesgo.');
-      return;
-    }
     this.running = true;
     this.startTime = Date.now();
-    workerLogger.info(`Iniciado. Ciclo cada ${this.cycleMs / 1000}s`);
+    workerLogger.info(`Puente 24/7 iniciado. Ciclo cada ${this.cycleMs / 1000}s`);
 
-    binanceWs.on('kline_closed', (kline: WsKline) => {
-      this.onKlineClosed(kline);
-    });
+    if (!this.wsListenersBound) {
+      this.wsListenersBound = true;
+      binanceWs.on('kline_closed', (kline: WsKline) => {
+        this.onKlineClosed(kline);
+      });
+      // Si el WebSocket se desconecta durante operación 24/7, limpiar cache para re-suscribir automáticamente
+      binanceWs.on('close', () => {
+        if (this.subscribedSymbols.size > 0) {
+          workerLogger.warn('[24/7] WebSocket cerrado; se re-suscribirán símbolos en el próximo ciclo.');
+          this.subscribedSymbols.clear();
+        }
+      });
+    }
 
     void this.bootstrap();
-    this.intervalId = setInterval(() => this.runCycle(), this.cycleMs);
+    this.intervalId = setInterval(() => {
+      void this.runCycle();
+    }, this.cycleMs);
   }
 
   private async bootstrap(): Promise<void> {
-    await this.reconciler.restoreOpenTrades(this.states);
+    try {
+      await this.reconciler.restoreOpenTrades(this.states);
+    } catch (err: unknown) {
+      workerLogger.error(`[24/7] Error restaurando trades abiertos al arranque: ${errorText(err)}`);
+    }
     await this.runCycle();
   }
 
@@ -81,6 +97,7 @@ export class TradingWorker {
       this.intervalId = null;
     }
     this.running = false;
+    this.cycleInProgress = false;
     workerLogger.info('Detenido.');
   }
 
@@ -135,33 +152,65 @@ export class TradingWorker {
     workerLogger.info(`Estrategia ${strategyId} pausada.`);
   }
 
-  // ── Ciclo principal ────────────────────────────────────────
+  // ── Ciclo principal 24/7 con guardia de concurrencia y validación de plan ──
 
   private async runCycle(): Promise<void> {
+    if (!this.running) return;
+    if (this.cycleInProgress) {
+      workerLogger.warn('[24/7] Ciclo anterior aún en curso; omitiendo tick solapado.');
+      return;
+    }
+
+    this.cycleInProgress = true;
     this.cycleCount++;
     this.lastCycleAt = new Date().toISOString();
 
     try {
-      const adminOnly = process.env.ADMIN_ONLY_TRADING === 'true';
-      let eligibleUserIds: number[] = [];
-
-      if (adminOnly) {
-        const admins = await User.findAll({
-          where: { role: { [Op.in]: ['admin', 'superadmin'] }, blocked: false },
-          attributes: ['id'],
-        });
-        eligibleUserIds = admins.map((row) => row.id);
-      } else {
-        const users = await User.findAll({
-          where: { blocked: false },
-          attributes: ['id'],
-        });
-        eligibleUserIds = users.map((row) => row.id);
+      // 1. Verificar controles globales en caliente (motor de riesgo y módulo worker)
+      if (isPausedByRiskSync()) {
+        return;
+      }
+      const workerModuleOn = await isModuleEnabled('worker').catch(() => true);
+      if (!workerModuleOn) {
+        return;
       }
 
-      const strategies = eligibleUserIds.length
-        ? await Strategy.findAll({ where: { isActive: true, userId: { [Op.in]: eligibleUserIds } } })
-        : [];
+      // 2. Validar usuarios elegibles según rol, bloqueo y suscripción/plan activo
+      const adminOnly = process.env.ADMIN_ONLY_TRADING === 'true';
+      const candidateUsers = await User.findAll({
+        where: adminOnly
+          ? { role: { [Op.in]: ['admin', 'superadmin'] }, blocked: false }
+          : { blocked: false },
+        attributes: ['id', 'role', 'plan'],
+      });
+
+      const eligibleUserIds = candidateUsers
+        .filter((u) => hasCapability(u.role, u.plan, 'strategies_auto'))
+        .map((u) => u.id);
+      const eligibleSet = new Set(eligibleUserIds);
+
+      // 3. Cargar TODAS las estrategias marcadas activas y desactivar las de usuarios sin plan/bloqueados
+      const allActiveStrategies = await Strategy.findAll({ where: { isActive: true } });
+      const strategies: Strategy[] = [];
+
+      for (const strat of allActiveStrategies) {
+        if (!eligibleSet.has(strat.userId)) {
+          workerLogger.warn(
+            `[24/7][Plan] Estrategia #${strat.id} (${strat.name}) de user=${strat.userId} detenida: suscripción vencida/cancelada o usuario sin permiso.`
+          );
+          await this.pauseStrategy(strat.id).catch(async () => {
+            await strat.update({ isActive: false }).catch(() => {});
+            this.states.delete(strat.id);
+          });
+          continue;
+        }
+        strategies.push(strat);
+      }
+
+      // 4. Si no hay conexión WS pero sí estrategias activas, forzar re-suscripción
+      if (strategies.length > 0 && !binanceWs.isConnected() && this.subscribedSymbols.size > 0) {
+        this.subscribedSymbols.clear();
+      }
 
       for (const strategy of strategies) {
         try {
@@ -185,10 +234,13 @@ export class TradingWorker {
       );
     } catch (err: unknown) {
       const text = errorText(err);
-      workerLogger.error(`Error general en ciclo: ${text}`);
+      workerLogger.error(`Error general en ciclo 24/7: ${text}`);
       if (text && text !== 'Error sin mensaje') {
         this.errors.push(`Cycle: ${text}`);
+        if (this.errors.length > 100) this.errors = this.errors.slice(-50);
       }
+    } finally {
+      this.cycleInProgress = false;
     }
   }
 
@@ -200,7 +252,7 @@ export class TradingWorker {
     workerLogger.info(`Suscrito a ${symbol} ${interval}`);
   }
 
-  private onKlineClosed(kline: WsKline): void {
+  private onKlineClosed(_kline: WsKline): void {
     // kline event hook
   }
 }
