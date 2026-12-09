@@ -1,6 +1,5 @@
 import { Request, Response } from 'express';
 import { brokerAccountService } from '../services/brokerAccount.service';
-import { isStaffRole } from '../utils/roles';
 import { ApiResponse } from '../types';
 
 function getTokenUser(req: Request) {
@@ -50,14 +49,13 @@ export const getBrokerAccount = async (req: Request, res: Response) => {
 export const createBrokerAccount = async (req: Request, res: Response) => {
   const response: ApiResponse = { success: true };
   try {
-    const tokenUser = getTokenUser(req);
     const { userId } = req.body;
     if (!assertOwner(req, Number(userId), res)) return;
-    const payload = { ...req.body };
-    if (!isStaffRole(tokenUser?.role)) {
-      payload.meta = { ...(payload.meta || {}), executionMode: 'live' };
-      payload.environment = 'mainnet';
-    }
+    const payload = {
+      ...req.body,
+      environment: 'mainnet',
+      meta: { ...(req.body?.meta || {}), executionMode: 'live' },
+    };
     response.data = await brokerAccountService.createAccount(payload);
     res.status(201).json(response);
   } catch (err: any) {
@@ -131,21 +129,17 @@ export const setPrimaryBrokerAccount = async (req: Request, res: Response) => {
 export const setBrokerAccountMode = async (req: Request, res: Response) => {
   const response: ApiResponse = { success: true };
   try {
-    const tokenUser = getTokenUser(req);
     const userId = Number(req.params.userId);
     const accountId = Number(req.params.id);
     if (!assertOwner(req, userId, res)) return;
     const mode = req.body?.mode === 'live' ? 'live' : 'demo';
-    if (!isStaffRole(tokenUser?.role) && mode === 'demo') {
+    if (mode !== 'live') {
       response.success = false;
-      response.error = 'El modo DEMO es exclusivo de administración. Las cuentas de usuario operan siempre en REAL.';
+      response.error = 'El modo DEMO fue eliminado. Todas las cuentas operan exclusivamente en REAL.';
       return res.status(403).json(response);
     }
-    response.data = await brokerAccountService.setExecutionMode(userId, accountId, mode);
-    response.message =
-      mode === 'live'
-        ? 'Cuenta en LIVE: las órdenes salen al broker'
-        : 'Cuenta en DEMO: las órdenes se simulan';
+    response.data = await brokerAccountService.setExecutionMode(userId, accountId, 'live');
+    response.message = 'Cuenta activa en modo REAL';
     res.json(response);
   } catch (err: any) {
     response.success = false;
