@@ -1,0 +1,190 @@
+// ============================================================
+// MT5 Native Service - Conector oficial de escritorio MetaTrader 5
+// Se comunica con el sidecar nativo de Python en 127.0.0.1:5558
+// Permite Login directo con Usuario, Contraseña y Servidor (sin EAs)
+// ============================================================
+import { spawn, ChildProcess } from 'child_process';
+import path from 'path';
+import { logger } from '../../utils/logger';
+
+const SIDECAR_URL = process.env.MT5_SIDECAR_URL || 'http://127.0.0.1:5558';
+
+class MT5NativeService {
+  private sidecarProcess: ChildProcess | null = null;
+  private isStarting = false;
+
+  async ensureSidecar(): Promise<boolean> {
+    try {
+      const alive = await this.ping();
+      if (alive) return true;
+    } catch {}
+
+    if (this.isStarting) return false;
+    this.isStarting = true;
+
+    try {
+      const scriptPath = path.resolve(__dirname, 'mt5_sidecar.py');
+      logger.info(`[MT5-Native] Iniciando sidecar nativo de MetaTrader 5: py ${scriptPath}`);
+
+      const child = spawn('py', [scriptPath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+
+      child.unref();
+      this.sidecarProcess = child;
+
+      // Esperar hasta 4 segundos a que el sidecar abra el puerto HTTP
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        if (await this.ping()) {
+          logger.info('[MT5-Native] Sidecar nativo de MetaTrader 5 listo en 127.0.0.1:5558');
+          this.isStarting = false;
+          return true;
+        }
+      }
+    } catch (err: any) {
+      logger.error('[MT5-Native] Error al iniciar sidecar de Python:', err?.message || err);
+    } finally {
+      this.isStarting = false;
+    }
+
+    return false;
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1500);
+      const res = await fetch(`${SIDECAR_URL}/status`, { signal: controller.signal });
+      clearTimeout(timeout);
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async getStatus(): Promise<{
+    connected: boolean;
+    terminal?: any;
+    account?: any;
+    sidecarRunning: boolean;
+  }> {
+    const running = await this.ensureSidecar();
+    if (!running) {
+      return { connected: false, sidecarRunning: false };
+    }
+
+    try {
+      const res = await fetch(`${SIDECAR_URL}/status`);
+      const data = (await res.json()) as any;
+      return {
+        connected: Boolean(data?.data?.connected),
+        terminal: data?.data?.terminal,
+        account: data?.data?.account,
+        sidecarRunning: true,
+      };
+    } catch (err) {
+      return { connected: false, sidecarRunning: false };
+    }
+  }
+
+  async connectAccount(login: number | string, password = '', server = ''): Promise<{
+    success: boolean;
+    account?: any;
+    error?: string;
+  }> {
+    await this.ensureSidecar();
+    try {
+      const res = await fetch(`${SIDECAR_URL}/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ login: Number(login), password, server }),
+      });
+      const data = (await res.json()) as any;
+      if (!res.ok || !data?.success) {
+        return { success: false, error: data?.error || 'Fallo de autenticación en MT5' };
+      }
+      return { success: true, account: data?.data };
+    } catch (err: any) {
+      return { success: false, error: `Error de conexión con sidecar MT5: ${err.message}` };
+    }
+  }
+
+  async executeOrder(order: {
+    symbol: string;
+    side: 'buy' | 'sell';
+    lot?: number;
+    volume?: number;
+    sl?: number;
+    tp?: number;
+    comment?: string;
+    magic?: number;
+  }): Promise<{
+    success: boolean;
+    ticket?: number | string;
+    executedPrice?: number;
+    volume?: number;
+    error?: string;
+  }> {
+    await this.ensureSidecar();
+    try {
+      const res = await fetch(`${SIDECAR_URL}/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(order),
+      });
+      const data = (await res.json()) as any;
+      if (!res.ok || !data?.success) {
+        return { success: false, error: data?.error || 'MT5 rechazó la orden' };
+      }
+      return {
+        success: true,
+        ticket: data?.data?.ticket,
+        executedPrice: data?.data?.price,
+        volume: data?.data?.volume,
+      };
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  async getPositions(magic?: number): Promise<any[]> {
+    await this.ensureSidecar();
+    try {
+      const url = magic ? `${SIDECAR_URL}/positions?magic=${magic}` : `${SIDECAR_URL}/positions`;
+      const res = await fetch(url);
+      const data = (await res.json()) as any;
+      return Array.isArray(data?.data) ? data.data : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async closePosition(ticket: number | string): Promise<{ success: boolean; error?: string }> {
+    await this.ensureSidecar();
+    try {
+      const res = await fetch(`${SIDECAR_URL}/positions/${ticket}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json()) as any;
+      return { success: Boolean(data?.success), error: data?.error };
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  async getPrice(symbol: string): Promise<number> {
+    await this.ensureSidecar();
+    try {
+      const res = await fetch(`${SIDECAR_URL}/price?symbol=${encodeURIComponent(symbol)}`);
+      const data = (await res.json()) as any;
+      return Number(data?.data?.price) || 0;
+    } catch {
+      return 0;
+    }
+  }
+}
+
+export const mt5NativeService = new MT5NativeService();

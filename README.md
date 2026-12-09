@@ -9,10 +9,10 @@ En Windows, `cd` y el comando van **en líneas distintas** (o unidos con `&&`):
 ```bat
 cd C:\PROYECTOS\orion\autotrading-back\backend
 pnpm install
-pnpm run dev
+pnpm run start:dev
 ```
 
-Equivale a `tsx watch src/app.ts`. Si `pnpm install` pide aprobar builds (`ERR_PNPM_IGNORED_BUILDS`), deja `true`/`false` reales en `pnpm-workspace.yaml` (`allowBuilds`) y vuelve a instalar.
+Equivale a `tsx src/app.ts` (arranque ligero sin file watcher). Si estás editando el backend y quieres recarga automática al guardar, usa `pnpm run dev` (`tsx watch src/app.ts`). Si `pnpm install` pide aprobar builds (`ERR_PNPM_IGNORED_BUILDS`), deja `true`/`false` reales en `pnpm-workspace.yaml` (`allowBuilds`) y vuelve a instalar.
 
 Copia `.env.example` a `.env` y completa `DATABASE_URL` y `JWT_SECRET`.
 

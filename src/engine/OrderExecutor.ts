@@ -59,6 +59,29 @@ export class OrderExecutor {
     if (!result.success) {
       workerLogger.error(`[OrderExecutor] Error abriendo orden: ${result.error}`);
       errors.push(`Open ${config.symbol}: ${result.error}`);
+      try {
+        await Trade.create({
+          userId: strategy.userId,
+          strategyId: strategy.id,
+          brokerAccountId: config.brokerAccountId ?? null,
+          broker: config.broker,
+          symbol: config.symbol,
+          side,
+          quantity: config.quantity ?? null,
+          status: 'failed',
+          entryPrice: price,
+          openedAt: new Date(),
+          closedAt: new Date(),
+          closeReason: result.error || 'Rechazada por el broker',
+          raw: {
+            ...(result.raw || {}),
+            clientOrderId,
+            error: result.error,
+          },
+        });
+      } catch (err: any) {
+        workerLogger.warn(`[OrderExecutor] No se pudo persistir trade fallido: ${err.message}`);
+      }
       return;
     }
 
@@ -88,7 +111,10 @@ export class OrderExecutor {
         status: 'open',
         entryPrice: result.executedPrice || price,
         openedAt: new Date(),
-        raw: result.raw || null,
+        raw: {
+          ...(result.raw || {}),
+          clientOrderId,
+        },
       });
       tradeId = trade.id;
     } catch (err: any) {

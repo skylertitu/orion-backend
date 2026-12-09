@@ -75,7 +75,7 @@ export class BybitAdapter implements IBrokerAdapter {
       accountType: 'UNIFIED',
     });
     if (data.retCode !== 0) {
-      throw new Error(data.retMsg || 'Bybit rechazó las credenciales');
+      throw new Error(data.retMsg || 'Bybit rechazo las credenciales');
     }
     return true;
   }
@@ -97,7 +97,7 @@ export class BybitAdapter implements IBrokerAdapter {
       `/v5/market/tickers?category=${this.category}&symbol=${normalized}`
     );
     if (data.retCode !== 0) {
-      throw new Error(data.retMsg || `Bybit rechazó ${normalized}`);
+      throw new Error(data.retMsg || `Bybit rechazo ${normalized}`);
     }
     const price = parseFloat(data.result?.list?.[0]?.lastPrice || '0');
     if (!price) {
@@ -171,7 +171,7 @@ export class BybitAdapter implements IBrokerAdapter {
           broker: this.brokerId,
           symbol,
           side: order.side,
-          error: data.retMsg || 'Bybit rechazó la orden',
+          error: data.retMsg || 'Bybit rechazo la orden',
           raw: data,
         };
       }
@@ -289,7 +289,7 @@ export class BybitAdapter implements IBrokerAdapter {
           symbol: '',
           side: 'sell',
           ticket,
-          error: err.message || 'Error al cerrar posición en Bybit (CCXT)',
+          error: err.message || 'Error al cerrar posicion en Bybit (CCXT)',
         };
       }
     }
@@ -301,7 +301,7 @@ export class BybitAdapter implements IBrokerAdapter {
         symbol: '',
         side: 'sell',
         ticket,
-        error: 'Cierre automático solo soportado en Bybit futures (linear)',
+        error: 'Cierre automatico solo soportado en Bybit futures (linear)',
       };
     }
 
@@ -315,7 +315,7 @@ export class BybitAdapter implements IBrokerAdapter {
           symbol: '',
           side: 'sell',
           ticket,
-          error: 'Posición no encontrada en Bybit',
+          error: 'Posicion no encontrada en Bybit',
         };
       }
 
@@ -337,7 +337,7 @@ export class BybitAdapter implements IBrokerAdapter {
           symbol: position.symbol,
           side: position.side === 'buy' ? 'sell' : 'buy',
           ticket,
-          error: data.retMsg || 'Error al cerrar posición en Bybit',
+          error: data.retMsg || 'Error al cerrar posicion en Bybit',
           raw: data,
         };
       }
@@ -357,7 +357,7 @@ export class BybitAdapter implements IBrokerAdapter {
         symbol: '',
         side: 'sell',
         ticket,
-        error: err.message || 'Error al cerrar posición en Bybit',
+        error: err.message || 'Error al cerrar posicion en Bybit',
       };
     }
   }
@@ -366,11 +366,11 @@ export class BybitAdapter implements IBrokerAdapter {
     const text = body.replace(/\s+/g, ' ').trim();
     if (status === 403 && /cloud access from your country/i.test(text)) {
       return new Error(
-        'Bybit bloquea este país (CloudFront 403). api.bybit.com no acepta este servidor; Binance sí.'
+        'Bybit bloquea este pais (CloudFront 403). api.bybit.com no acepta este servidor; Binance si.'
       );
     }
     if (status === 403) {
-      return new Error(`Bybit respondió 403: ${text.slice(0, 180) || 'acceso prohibido'}`);
+      return new Error(`Bybit respondio 403: ${text.slice(0, 180) || 'acceso prohibido'}`);
     }
     return new Error(`Bybit HTTP ${status}${text ? `: ${text.slice(0, 180)}` : ''}`);
   }
@@ -396,7 +396,7 @@ export class BybitAdapter implements IBrokerAdapter {
       };
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error('Bybit no respondió a tiempo (8s)');
+        throw new Error('Bybit no respondio a tiempo (8s)');
       }
       throw err;
     } finally {
@@ -404,6 +404,7 @@ export class BybitAdapter implements IBrokerAdapter {
     }
   }
 
+  // Corregido: privateGet ahora lanza error HTTP y tiene timeout — igual que publicGet
   private async privateGet(path: string, params: Record<string, string>) {
     const timestamp = Date.now().toString();
     const recvWindow = '5000';
@@ -411,37 +412,64 @@ export class BybitAdapter implements IBrokerAdapter {
     const signature = this.sign(timestamp, recvWindow, queryString);
     const url = queryString ? `${this.baseUrl}${path}?${queryString}` : `${this.baseUrl}${path}`;
 
-    const res = await fetch(url, {
-      headers: {
-        'X-BAPI-API-KEY': this.apiKey,
-        'X-BAPI-TIMESTAMP': timestamp,
-        'X-BAPI-RECV-WINDOW': recvWindow,
-        'X-BAPI-SIGN': signature,
-      },
-    });
-
-    return (await res.json()) as any;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'X-BAPI-API-KEY': this.apiKey,
+          'X-BAPI-TIMESTAMP': timestamp,
+          'X-BAPI-RECV-WINDOW': recvWindow,
+          'X-BAPI-SIGN': signature,
+        },
+        signal: controller.signal,
+      });
+      const body = await res.text();
+      if (!res.ok) throw this.bybitHttpError(res.status, body);
+      return JSON.parse(body) as any;
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new Error('Bybit no respondio a tiempo (8s) en peticion privada');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
+  // Corregido: privatePost ahora lanza error HTTP y tiene timeout
   private async privatePost(path: string, body: Record<string, string>) {
     const timestamp = Date.now().toString();
     const recvWindow = '5000';
     const payload = JSON.stringify(body);
     const signature = this.sign(timestamp, recvWindow, payload);
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-BAPI-API-KEY': this.apiKey,
-        'X-BAPI-TIMESTAMP': timestamp,
-        'X-BAPI-RECV-WINDOW': recvWindow,
-        'X-BAPI-SIGN': signature,
-      },
-      body: payload,
-    });
-
-    return (await res.json()) as any;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(`${this.baseUrl}${path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-BAPI-API-KEY': this.apiKey,
+          'X-BAPI-TIMESTAMP': timestamp,
+          'X-BAPI-RECV-WINDOW': recvWindow,
+          'X-BAPI-SIGN': signature,
+        },
+        body: payload,
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      if (!res.ok) throw this.bybitHttpError(res.status, text);
+      return JSON.parse(text) as any;
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new Error('Bybit no respondio a tiempo (8s) en peticion privada');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private sign(timestamp: string, recvWindow: string, payload: string): string {

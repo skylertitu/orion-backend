@@ -1,6 +1,7 @@
 import Trade from '../models/Trade';
 import { workerLogger } from '../utils/logger';
 import { StrategyState } from './StrategyState';
+import { BrokerId, BrokerPosition } from './engine.types';
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -68,6 +69,64 @@ export class PositionReconciler {
       }
       states.delete(id);
       workerLogger.info(`[Reconciler] Estado en memoria purgado para estrategia #${id}`);
+    }
+  }
+
+  /**
+   * Compara las posiciones abiertas en la base de datos contra las posiciones reales del broker.
+   * Si una posición ya no existe en el broker (cerrada por SL/TP en broker o cierre manual),
+   * se marca como cerrada en la base de datos y se limpia de los estados en memoria.
+   */
+  async reconcileWithBroker(
+    userId: number,
+    brokerId: BrokerId,
+    brokerPositions: BrokerPosition[],
+    states?: Map<number, StrategyState>,
+    brokerAccountId?: number
+  ): Promise<{ reconciledClosed: number; openMatched: number }> {
+    try {
+      const openTrades = await Trade.findAll({
+        where: {
+          userId,
+          broker: brokerId,
+          status: 'open',
+          ...(brokerAccountId ? { brokerAccountId } : {}),
+        },
+      });
+
+      let reconciledClosed = 0;
+      let openMatched = 0;
+      const brokerTickets = new Set(brokerPositions.map((p) => String(p.ticket)));
+
+      for (const trade of openTrades) {
+        const ticketStr = String(trade.ticket || trade.id);
+        if (brokerTickets.has(ticketStr)) {
+          openMatched++;
+        } else {
+          reconciledClosed++;
+          await trade.update({
+            status: 'closed',
+            closedAt: new Date(),
+            closeReason: 'reconciled_closed_on_broker',
+          });
+          workerLogger.info(
+            `[Reconciler] Trade #${trade.id} (ticket=${trade.ticket}) cerrado en broker; sincronizado en BD.`
+          );
+
+          if (states && trade.strategyId && states.has(trade.strategyId)) {
+            const state = states.get(trade.strategyId);
+            if (state?.tradeId === trade.id || state?.ticket === trade.ticket) {
+              states.delete(trade.strategyId);
+              workerLogger.info(`[Reconciler] Estado en memoria purgado para estrategia #${trade.strategyId}`);
+            }
+          }
+        }
+      }
+
+      return { reconciledClosed, openMatched };
+    } catch (err: unknown) {
+      workerLogger.error(`[Reconciler] Error en reconciliación con broker: ${errorText(err)}`);
+      return { reconciledClosed: 0, openMatched: 0 };
     }
   }
 }

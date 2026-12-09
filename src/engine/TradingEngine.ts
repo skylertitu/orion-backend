@@ -118,6 +118,9 @@ class TradingEngine {
       const qty = Number(trade.quantity) || Number(trade.lot) || 0;
       const current = await adapter.getPrice(trade.symbol).catch(() => entry);
       const delta = trade.side === 'sell' ? entry - current : current - entry;
+      const raw = (trade.raw || {}) as Record<string, any>;
+      const sl = raw.sl != null && !isNaN(Number(raw.sl)) ? Number(raw.sl) : undefined;
+      const tp = raw.tp != null && !isNaN(Number(raw.tp)) ? Number(raw.tp) : undefined;
       positions.push({
         broker: brokerId,
         ticket: trade.ticket || trade.id,
@@ -128,6 +131,8 @@ class TradingEngine {
         openPrice: entry,
         currentPrice: current,
         profit: delta * qty,
+        sl,
+        tp,
         comment: 'DEMO',
         brokerAccountId: trade.brokerAccountId || brokerAccountId,
       });
@@ -151,9 +156,20 @@ class TradingEngine {
       },
     });
 
-    const symbol = trade?.symbol || '';
-    const side = (trade?.side || 'sell') as OrderSide;
-    const rawExitPrice = symbol ? await adapter.getPrice(symbol).catch(() => Number(trade?.entryPrice || 0)) : 0;
+    if (!trade) {
+      return {
+        success: false,
+        broker: brokerId,
+        ticket,
+        symbol: '',
+        side: 'sell',
+        error: 'Posición simulada no encontrada para este usuario',
+      };
+    }
+
+    const symbol = trade.symbol;
+    const side = (trade.side || 'sell') as OrderSide;
+    const rawExitPrice = await adapter.getPrice(symbol).catch(() => Number(trade.entryPrice || 0));
     const slippagePct = Number(process.env.PAPER_SLIPPAGE_PCT) || 0.0005;
     const closeSide: OrderSide = side === 'buy' ? 'sell' : 'buy';
     const exitPrice =
@@ -161,34 +177,29 @@ class TradingEngine {
         ? rawExitPrice * (1 + slippagePct)
         : rawExitPrice * (1 - slippagePct);
 
-    let pnlPct = 0;
-    let pnlUsd = 0;
     const feeRate = Number(process.env.PAPER_FEE_RATE) || 0.001;
+    const entry = Number(trade.entryPrice) || 0;
+    const qty = Number(trade.quantity) || Number(trade.lot) || 0;
+    const pnlPct = signedPnlRatio(side, entry, exitPrice);
+    const grossPnlUsd = side === 'sell' ? (entry - exitPrice) * qty : (exitPrice - entry) * qty;
+    const totalFeesUsd = (entry * qty + exitPrice * qty) * feeRate;
+    const pnlUsd = grossPnlUsd - totalFeesUsd;
 
-    if (trade) {
-      const entry = Number(trade.entryPrice) || 0;
-      const qty = Number(trade.quantity) || Number(trade.lot) || 0;
-      pnlPct = signedPnlRatio(side, entry, exitPrice);
-      const grossPnlUsd = side === 'sell' ? (entry - exitPrice) * qty : (exitPrice - entry) * qty;
-      const totalFeesUsd = (entry * qty + exitPrice * qty) * feeRate;
-      pnlUsd = grossPnlUsd - totalFeesUsd;
-
-      await trade.update({
-        status: 'closed',
+    await trade.update({
+      status: 'closed',
+      exitPrice,
+      closedAt: new Date(),
+      closeReason: 'demo_close',
+      pnlPct,
+      raw: {
+        ...(trade.raw || {}),
         exitPrice,
-        closedAt: new Date(),
-        closeReason: 'demo_close',
         pnlPct,
-        raw: {
-          ...(trade.raw || {}),
-          exitPrice,
-          pnlPct,
-          pnlUsd,
-          totalFeesUsd,
-          closedMode: 'demo',
-        },
-      });
-    }
+        pnlUsd,
+        totalFeesUsd,
+        closedMode: 'demo',
+      },
+    });
 
     return {
       success: true,
@@ -204,11 +215,56 @@ class TradingEngine {
 
   async execute(order: UnifiedOrder): Promise<OrderResult> {
     try {
+      if (order.userId && order.clientOrderId) {
+        const recentTrades = await Trade.findAll({
+          where: {
+            userId: order.userId,
+          },
+          order: [['createdAt', 'DESC']],
+          limit: 50,
+        });
+        const match = recentTrades.find(
+          (t) => (t.raw as any)?.clientOrderId === order.clientOrderId || t.ticket === order.clientOrderId
+        );
+        if (match) {
+          engineLogger.warn(
+            `[Idempotency] Orden duplicada ignorada: clientOrderId=${order.clientOrderId} ya existe (tradeId=${match.id})`
+          );
+          return {
+            success: true,
+            broker: order.broker,
+            ticket: match.ticket || match.id,
+            symbol: match.symbol,
+            side: match.side,
+            quantity: match.quantity ? Number(match.quantity) : undefined,
+            lot: match.lot ? Number(match.lot) : undefined,
+            executedPrice: Number(match.entryPrice),
+            brokerAccountId: match.brokerAccountId ?? undefined,
+            raw: {
+              ...(match.raw || {}),
+              idempotentReplay: true,
+              originalTradeId: match.id,
+            },
+          };
+        }
+      }
+
       const { adapter, brokerAccountId, executionMode } = await this.resolveAdapter(order);
-      const result =
+      let result =
         executionMode === 'demo'
           ? await this.paperFill(order, adapter, brokerAccountId)
           : await adapter.executeOrder(order);
+
+      if (!result) {
+        result = {
+          success: false,
+          broker: order.broker,
+          symbol: order.symbol,
+          side: order.side,
+          error: 'El adaptador no retornó respuesta de ejecución',
+        };
+      }
+
       if (brokerAccountId) {
         result.brokerAccountId = brokerAccountId;
       }
@@ -259,8 +315,8 @@ class TradingEngine {
         connected = await adapter.isConnected();
         if (id === 'mt5') {
           message = connected
-            ? 'OrionBridge respondió PONG.'
-            : 'Adjunta OrionBridge en un gráfico de MT4/MT5. El puente está listo, el EA no contestó el PING.';
+            ? 'Conector nativo MetaTrader 5 conectado.'
+            : 'Conector nativo MT5 listo en PC. Inicia sesión con tu cuenta en Conexiones.';
         } else if (id === 'bybit') {
           message = connected
             ? 'API pública de Bybit responde.'
@@ -400,6 +456,102 @@ class TradingEngine {
     }
 
     return this.getAdapter(brokerId).closePosition(ticket);
+  }
+
+  async closeAllPositions(
+    userId: number,
+    brokerId?: BrokerId,
+    brokerAccountId?: number
+  ): Promise<{
+    total: number;
+    closed: number;
+    failed: number;
+    results: Array<{ ticket: string | number; broker: BrokerId; success: boolean; error?: string }>;
+  }> {
+    const positions = await this.getUserPositions(userId, brokerId, brokerAccountId);
+    if (!positions || positions.length === 0) {
+      return { total: 0, closed: 0, failed: 0, results: [] };
+    }
+
+    const settled = await Promise.allSettled(
+      positions.map((pos) =>
+        this.closePosition(pos.broker, pos.ticket, userId, pos.brokerAccountId)
+      )
+    );
+
+    const results = settled.map((res, idx) => {
+      const pos = positions[idx];
+      if (res.status === 'fulfilled') {
+        return {
+          ticket: pos.ticket,
+          broker: pos.broker,
+          success: res.value.success,
+          error: res.value.error,
+        };
+      } else {
+        return {
+          ticket: pos.ticket,
+          broker: pos.broker,
+          success: false,
+          error: res.reason?.message || 'Error desconocido al cerrar posición',
+        };
+      }
+    });
+
+    const closed = results.filter((r) => r.success).length;
+    const failed = results.length - closed;
+
+    return {
+      total: positions.length,
+      closed,
+      failed,
+      results,
+    };
+  }
+
+  async modifyPosition(params: {
+    brokerId: BrokerId;
+    ticket: string | number;
+    userId: number;
+    brokerAccountId?: number;
+    sl?: number | null;
+    tp?: number | null;
+  }): Promise<{ success: boolean; error?: string; data?: any }> {
+    const { ticket, userId, brokerAccountId, sl, tp } = params;
+
+    const trade = await Trade.findOne({
+      where: {
+        userId,
+        ticket: String(ticket),
+        status: 'open',
+        ...(brokerAccountId ? { brokerAccountId } : {}),
+      },
+    });
+
+    if (trade) {
+      const existingRaw = (trade.raw || {}) as Record<string, any>;
+      const updatedRaw = {
+        ...existingRaw,
+        ...(sl !== undefined ? { sl } : {}),
+        ...(tp !== undefined ? { tp } : {}),
+        modifiedAt: new Date().toISOString(),
+      };
+      await trade.update({ raw: updatedRaw });
+      return {
+        success: true,
+        data: {
+          ticket,
+          sl: updatedRaw.sl,
+          tp: updatedRaw.tp,
+          modifiedAt: updatedRaw.modifiedAt,
+        },
+      };
+    }
+
+    return {
+      success: false,
+      error: `No se encontró la posición activa con ticket ${ticket} para el usuario.`,
+    };
   }
 
   async getPrice(

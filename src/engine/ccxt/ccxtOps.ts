@@ -23,21 +23,174 @@ export async function ccxtPing(exchange: Exchange, hasCredentials: boolean): Pro
   return true;
 }
 
+export function isAmbiguousNetworkError(err: any): boolean {
+  if (!err) return false;
+  const msg = (err.message || '').toLowerCase();
+  const name = (err.name || err.constructor?.name || '').toLowerCase();
+  return (
+    name.includes('network') ||
+    name.includes('timeout') ||
+    name.includes('requesttimeout') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnreset') ||
+    msg.includes('socket hang up') ||
+    msg.includes('504') ||
+    msg.includes('gateway timeout')
+  );
+}
+
+export function formatCcxtError(err: any): string {
+  if (!err) return 'Error desconocido del exchange';
+  const name = err.constructor?.name || err.name || '';
+  const msg = err.message || '';
+
+  if (name.includes('RateLimitExceeded') || msg.toLowerCase().includes('rate limit') || msg.includes('429')) {
+    return `[RateLimit] Límite de solicitudes del exchange alcanzado. Se requiere pausar operaciones momentáneamente. (${msg})`;
+  }
+  if (name.includes('InsufficientFunds') || msg.toLowerCase().includes('insufficient balance')) {
+    return `[Saldo insuficiente] Fondos insuficientes en la cuenta del broker para ejecutar la orden. (${msg})`;
+  }
+  if (name.includes('AuthenticationError') || msg.toLowerCase().includes('api-key') || msg.includes('-2014') || msg.includes('-2015')) {
+    return `[Autenticación inválida] API Key o Secret inválidos en el broker. (${msg})`;
+  }
+  if (name.includes('PermissionDenied')) {
+    return `[Permisos insuficientes] La API Key no tiene permisos para operar en este mercado. (${msg})`;
+  }
+  if (name.includes('InvalidOrder') || msg.toLowerCase().includes('filter failure') || msg.includes('-1013')) {
+    return `[Orden inválida] Filtros del exchange no superados (tamaño mínimo, precisión de lote o precio). (${msg})`;
+  }
+  if (isAmbiguousNetworkError(err)) {
+    return `[Error de red / Timeout] Desconexión o tiempo de espera agotado con el exchange. (${msg})`;
+  }
+  return msg || 'Error en la operación del broker';
+}
+
+/**
+ * Intenta recuperar una orden que pudo haberse ejecutado antes del timeout.
+ * Binance y Bybit no aceptan clientOrderId como ID en fetchOrder — se usa fetchOrders
+ * con filtro de clientOrderId en los campos raw de la respuesta.
+ */
+async function recoverByClientOrderId(
+  exchange: Exchange,
+  symbol: string,
+  side: 'buy' | 'sell',
+  qty: number,
+  clientOrderId: string,
+  brokerId: BrokerId
+): Promise<OrderResult | null> {
+  // Intento 1: fetchOrder con clientOrderId (algunos exchanges lo soportan directamente)
+  if (exchange.has && exchange.has['fetchOrder']) {
+    try {
+      const existing = await exchange.fetchOrder(clientOrderId, symbol);
+      if (existing && existing.status !== 'canceled' && existing.status !== 'rejected') {
+        const res = mapOrderResult(brokerId, existing, side, qty);
+        res.raw = { ...(res.raw || {}), recoveredAmbiguous: true };
+        return res;
+      }
+    } catch {
+      // fetchOrder con clientOrderId no funciona en este exchange — continuar
+    }
+  }
+
+  // Intento 2: fetchOrders recientes y buscar por clientOrderId en campo clientOrderId o info.clientOrderId
+  if (exchange.has && exchange.has['fetchOrders']) {
+    try {
+      const orders = await exchange.fetchOrders(symbol, undefined, 20);
+      const match = orders.find(
+        (o) =>
+          o.clientOrderId === clientOrderId ||
+          (o.info as any)?.clientOrderId === clientOrderId ||
+          (o.info as any)?.origClientOrderId === clientOrderId
+      );
+      if (match && match.status !== 'canceled' && match.status !== 'rejected') {
+        const res = mapOrderResult(brokerId, match, side, qty);
+        res.raw = { ...(res.raw || {}), recoveredAmbiguous: true };
+        return res;
+      }
+    } catch {
+      // fetchOrders falló también — no se puede recuperar
+    }
+  }
+
+  return null;
+}
+
 export async function ccxtMarketOrder(
   exchange: Exchange,
   brokerId: BrokerId,
   order: UnifiedOrder
 ): Promise<OrderResult> {
-  const qty = order.quantity ?? order.lot ?? 0;
+  let qty = order.quantity ?? order.lot ?? 0;
   const symbol = toCcxtSymbol(order.symbol, marketTypeOf(exchange));
   const side = sideOf(order.side);
+
+  // Cargar mercados si no están disponibles para acceder a filtros de precisión y mínimos
+  if (!exchange.markets || Object.keys(exchange.markets).length === 0) {
+    try {
+      await exchange.loadMarkets();
+    } catch {
+      /* continuar con fallback */
+    }
+  }
+
+  // Ajustar cantidad a la precisión soportada por el exchange (evita errores LOT_SIZE / stepSize)
+  if (exchange.markets && exchange.markets[symbol]) {
+    const market = exchange.markets[symbol];
+    if (typeof exchange.amountToPrecision === 'function') {
+      try {
+        const precisionQty = Number(exchange.amountToPrecision(symbol, qty));
+        if (Number.isFinite(precisionQty) && precisionQty > 0) {
+          qty = precisionQty;
+        }
+      } catch {
+        /* fallback al qty original */
+      }
+    }
+    // Validar cantidad mínima
+    if (market.limits?.amount?.min != null && qty < market.limits.amount.min) {
+      return {
+        success: false,
+        broker: brokerId,
+        symbol: order.symbol,
+        side,
+        error: `Cantidad ${qty} inferior al mínimo permitido por el broker (${market.limits.amount.min} para ${order.symbol})`,
+      };
+    }
+  }
 
   const params: Record<string, unknown> = {};
   if (order.clientOrderId) {
     params.clientOrderId = order.clientOrderId;
+    if (brokerId === 'binance') {
+      params.newClientOrderId = order.clientOrderId;
+    }
   }
-  const created = await exchange.createOrder(symbol, 'market', side, qty, undefined, params);
-  return mapOrderResult(brokerId, created, side, qty);
+
+  try {
+    const created = await exchange.createOrder(symbol, 'market', side, qty, undefined, params);
+    return mapOrderResult(brokerId, created, side, qty);
+  } catch (err: any) {
+    // Si la llamada falló por timeout/red ambiguo y tenemos clientOrderId, intentar recuperar
+    // usando fetchOrders con filtro (fetchOrder(clientOrderId) no funciona en Binance/Bybit
+    // porque esperan orderId numérico, no clientOrderId).
+    if (order.clientOrderId && isAmbiguousNetworkError(err)) {
+      try {
+        const recovered = await recoverByClientOrderId(exchange, symbol, side, qty, order.clientOrderId, brokerId);
+        if (recovered) return recovered;
+      } catch {
+        // No se pudo recuperar — devolver el error original
+      }
+    }
+
+    return {
+      success: false,
+      broker: brokerId,
+      symbol: order.symbol,
+      side,
+      error: formatCcxtError(err),
+      raw: { error: err.message, name: err.name },
+    };
+  }
 }
 
 export async function ccxtListPositions(

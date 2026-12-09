@@ -14,6 +14,7 @@ import {
   ccxtListPositions,
   ccxtMarketOrder,
   ccxtPing,
+  isAmbiguousNetworkError,
 } from '../ccxt/ccxtOps';
 
 export interface BinanceAdapterOptions {
@@ -60,22 +61,26 @@ export class BinanceAdapter implements IBrokerAdapter {
   }
 
   async isConnected(): Promise<boolean> {
+    const hasCreds = Boolean(this.apiKey && this.apiSecret);
     if (isCcxtEnabled()) {
       try {
-        return await ccxtPing(this.getExchange(), Boolean(this.apiKey && this.apiSecret));
-      } catch {
-        /* legacy fallback */
+        return await ccxtPing(this.getExchange(), hasCreds);
+      } catch (err: any) {
+        if (hasCreds) {
+          return false;
+        }
+        /* legacy fallback para público */
       }
     }
     try {
-      if (this.apiKey && this.apiSecret) {
+      if (hasCreds) {
         const timestamp = Date.now();
         const query = `timestamp=${timestamp}`;
         const signature = await this._sign(query);
         const res = await fetch(`${this.baseUrl}/api/v3/account?${query}&signature=${signature}`, {
           headers: { 'X-MBX-APIKEY': this.apiKey },
         });
-        if (res.ok) return true;
+        return res.ok;
       }
       await binanceService.getPrice('BTCUSDT');
       return true;
@@ -254,17 +259,7 @@ export class BinanceAdapter implements IBrokerAdapter {
     }
 
     if (isCcxtEnabled()) {
-      try {
-        return await ccxtMarketOrder(this.getExchange(), this.brokerId, order);
-      } catch (err: any) {
-        return {
-          success: false,
-          broker: this.brokerId,
-          symbol,
-          side: side.toLowerCase() as 'buy' | 'sell',
-          error: err.message || 'Error en Binance (CCXT)',
-        };
-      }
+      return ccxtMarketOrder(this.getExchange(), this.brokerId, order);
     }
 
     try {
@@ -283,7 +278,7 @@ export class BinanceAdapter implements IBrokerAdapter {
           broker: this.brokerId,
           symbol,
           side: side.toLowerCase() as 'buy' | 'sell',
-          error: data.msg || 'Error en Binance',
+          error: this.formatBinanceError(data, res.status),
           raw: data,
         };
       }
@@ -298,14 +293,69 @@ export class BinanceAdapter implements IBrokerAdapter {
         raw: data,
       };
     } catch (err: any) {
+      if (order.clientOrderId && isAmbiguousNetworkError(err)) {
+        const recovered = await this.queryOrderByClientOrderId(symbol, order.clientOrderId);
+        if (recovered) return recovered;
+      }
       return {
         success: false,
         broker: this.brokerId,
         symbol,
         side: side.toLowerCase() as 'buy' | 'sell',
-        error: err.message,
+        error: isAmbiguousNetworkError(err)
+          ? `[Error de red / Timeout] Desconexión o tiempo de espera agotado con Binance: ${err.message}`
+          : err.message,
       };
     }
+  }
+
+  async queryOrderByClientOrderId(symbol: string, origClientOrderId: string): Promise<OrderResult | null> {
+    try {
+      const timestamp = Date.now();
+      const query = `symbol=${symbol}&origClientOrderId=${encodeURIComponent(origClientOrderId)}&timestamp=${timestamp}`;
+      const signature = await this._sign(query);
+      const res = await fetch(`${this.baseUrl}/api/v3/order?${query}&signature=${signature}`, {
+        headers: { 'X-MBX-APIKEY': this.apiKey },
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as any;
+      if (data && data.status && data.status !== 'CANCELED' && data.status !== 'REJECTED') {
+        return {
+          success: true,
+          broker: this.brokerId,
+          ticket: data.orderId,
+          symbol: data.symbol,
+          side: data.side.toLowerCase() as 'buy' | 'sell',
+          quantity: parseFloat(data.executedQty || data.origQty || '0'),
+          executedPrice: parseFloat(data.price || data.fills?.[0]?.price || '0'),
+          raw: { ...data, recoveredAmbiguous: true },
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private formatBinanceError(data: any, httpStatus: number): string {
+    const code = data?.code;
+    const msg = data?.msg || 'Error en Binance';
+    if (httpStatus === 429 || code === -1003) {
+      return `[RateLimit] Límite de peticiones de Binance alcanzado (HTTP 429 / code ${code}): ${msg}`;
+    }
+    if (code === -1013) {
+      return `[Filtro de orden] Filtro no superado en Binance (LOT_SIZE, MIN_NOTIONAL o precisión decimal): ${msg}`;
+    }
+    if (code === -2010) {
+      return `[Saldo insuficiente] Saldo insuficiente en la cuenta Binance para ejecutar la orden: ${msg}`;
+    }
+    if (code === -2014 || code === -2015) {
+      return `[Credenciales inválidas] API Key o Secret inválidos o con permisos insuficientes en Binance: ${msg}`;
+    }
+    if (code === -1021) {
+      return `[Desincronización horaria] Timestamp fuera de la ventana recvWindow de Binance: ${msg}`;
+    }
+    return msg;
   }
 
   private async _sign(query: string): Promise<string> {

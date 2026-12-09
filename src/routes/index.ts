@@ -18,8 +18,10 @@ import indicatorRoutes from './indicator.routes';
 import jupiterRoutes from './jupiter.routes';
 import researchRoutes from './research.routes';
 import billingRoutes from './billing.routes';
+import webhookRoutes from './webhook.routes';
 import { getSystemOverview } from '../controllers/system.controller';
 import { ccxtStatus } from '../engine/ccxt/ccxtConfig';
+import { tradingEngine } from '../engine/TradingEngine';
 
 const router = Router();
 
@@ -32,9 +34,21 @@ router.get('/health', async (_req, res) => {
     database = false;
   }
 
+  const mem = process.memoryUsage();
+
   res.json({
     success: true,
     data: {
+      status: 'ok',
+      uptimeSeconds: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+      environment: process.env.NODE_ENV || 'development',
+      nodeVersion: process.version,
+      memory: {
+        rssMb: Math.round(mem.rss / 1024 / 1024),
+        heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
+        heapTotalMb: Math.round(mem.heapTotal / 1024 / 1024),
+      },
       database,
       firebaseAdmin: isFirebaseAdminReady(),
       firebaseAuth: isFirebaseAuthReady(),
@@ -50,6 +64,9 @@ router.get('/health', async (_req, res) => {
         reason: LUCY_INTEGRATION.reason,
       },
       ccxt: ccxtStatus(),
+      tradingEngine: {
+        registeredBrokers: tradingEngine.getRegisteredBrokers(),
+      },
     },
   });
 });
@@ -69,6 +86,7 @@ router.use('/indicators', indicatorRoutes);
 router.use('/jupiter', jupiterRoutes);
 router.use('/research', researchRoutes);
 router.use('/billing', billingRoutes);
+router.use('/webhook', webhookRoutes);
 router.get('/system/status', getSystemOverview);
 
 export default router;

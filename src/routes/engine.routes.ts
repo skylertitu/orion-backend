@@ -8,16 +8,24 @@ import {
   executeOrder,
   getPositions,
   closePosition,
+  closeAllPositions,
+  modifyPosition,
   getPrice,
   handleKillSwitch,
   getPaperSummary,
   resetPaperAccount,
 } from '../controllers/engine.controller';
+import {
+  getMt5BridgeStatus,
+  downloadOrionBridge,
+} from '../controllers/mt5Bridge.controller';
 
 const router = Router();
 
 router.get('/brokers', getBrokers);
 router.get('/price', getPrice);
+router.get('/mt5/status', getMt5BridgeStatus);
+router.get('/mt5/download-bridge', downloadOrionBridge);
 router.get('/paper-summary', authMiddleware, getPaperSummary);
 router.post('/paper-reset', authMiddleware, resetPaperAccount);
 router.post(
@@ -41,6 +49,20 @@ router.delete(
   requireModule('trading'),
   requireCapability('manual_orders'),
   closePosition
+);
+router.patch(
+  '/positions/:broker/:ticket',
+  authMiddleware,
+  requireModule('trading'),
+  requireCapability('manual_orders'),
+  modifyPosition
+);
+router.post(
+  '/positions/close-all',
+  authMiddleware,
+  requireModule('trading'),
+  requireCapability('manual_orders'),
+  closeAllPositions
 );
 router.post(
   '/kill-switch',

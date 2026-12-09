@@ -131,9 +131,42 @@ const start = async () => {
       }
     });
 
+    const gracefulShutdown = (signal: string) => {
+      logger.info(`[Server] Recibida señal ${signal}. Cerrando servicios ordenadamente...`);
+      try {
+        if (tradingWorker) {
+          tradingWorker.stop();
+        }
+        if (process.env.MT_ENABLED === 'true') {
+          metatraderService.disconnect();
+        }
+      } catch (err: any) {
+        logger.warn(`[Server] Error al detener worker/MT5: ${err?.message}`);
+      }
+
+      server.close(async () => {
+        logger.info('[Server] Servidor HTTP detenido.');
+        try {
+          await sequelize.close();
+          logger.info('[Database] Conexiones de base de datos liberadas.');
+        } catch (dbErr: any) {
+          logger.error(`[Database] Error al cerrar pool de Sequelize: ${dbErr?.message}`);
+        }
+        process.exit(0);
+      });
+
+      setTimeout(() => {
+        logger.warn('[Server] Forzando cierre del proceso tras timeout de shutdown.');
+        process.exit(1);
+      }, 10000).unref();
+    };
+
+    process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+    process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+
     server.on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {
-        logger.error(`[Server] El puerto ${PORT} ya está en uso. Cierra el otro npm run dev y vuelve a intentar.`);
+        logger.error(`[Server] El puerto ${PORT} ya está en uso. Cierra la otra instancia del backend (pnpm run start:dev) y vuelve a intentar.`);
       } else {
         logger.error(`[Server] ${err.message}`);
       }

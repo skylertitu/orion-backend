@@ -32,14 +32,23 @@ export const BINANCE_PAIRS: BinancePair[] = [
 
 export const BINANCE_SYMBOLS = BINANCE_PAIRS.map((p) => p.symbol);
 
+const CRYPTO_QUOTES = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'BTC', 'ETH', 'EUR', 'TRY'];
+
 export function normalizeSymbol(input: string): string {
-  const upper = input.toUpperCase().trim();
-  if (BINANCE_SYMBOLS.includes(upper)) return upper;
-  const withQuote = upper.endsWith('USDT') ? upper : `${upper}USDT`;
-  return withQuote;
+  if (!input) return 'BTCUSDT';
+  const clean = input.toUpperCase().trim().replace(/[\/\-_:]/g, '');
+  if (BINANCE_SYMBOLS.includes(clean)) return clean;
+  // Si ya tiene una cotización crypto válida, respetarla
+  for (const q of CRYPTO_QUOTES) {
+    if (clean.endsWith(q) && clean.length > q.length) {
+      return clean;
+    }
+  }
+  return `${clean}USDT`;
 }
 
 export function isValidBinanceSymbol(symbol: string): boolean {
   const normalized = normalizeSymbol(symbol);
-  return BINANCE_SYMBOLS.includes(normalized) || (normalized.endsWith('USDT') && normalized.length >= 5);
+  return BINANCE_SYMBOLS.includes(normalized) ||
+    CRYPTO_QUOTES.some((q) => normalized.endsWith(q) && normalized.length >= q.length + 2);
 }

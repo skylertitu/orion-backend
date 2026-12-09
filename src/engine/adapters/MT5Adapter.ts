@@ -1,10 +1,12 @@
 // ============================================================
-// MT5Adapter - Adaptador por cuenta (magic + comentario Orion)
-// El terminal es compartido; el aislamiento es por magic de broker_account.
+// MT5Adapter - Adaptador por cuenta para MetaTrader 5
+// Soporta tanto conexión nativa de escritorio (MetaTrader5 Python)
+// como puente ZeroMQ fallback.
 // ============================================================
 import { IBrokerAdapter } from '../IBrokerAdapter';
 import { BrokerId, BrokerPosition, OrderResult, UnifiedOrder } from '../engine.types';
 import { metatraderService } from '../../integrations/metatrader/mt.service';
+import { mt5NativeService } from '../../integrations/metatrader/mt5Native.service';
 import { commentForAccount, magicForAccount, parseOwnerFromComment } from '../mtIdentity';
 
 export interface MT5AdapterOptions {
@@ -33,11 +35,22 @@ export class MT5Adapter implements IBrokerAdapter {
 
   async isConnected(): Promise<boolean> {
     if (process.env.MT_ENABLED !== 'true') return false;
+    const isNative = await mt5NativeService.ping().catch(() => false);
+    if (isNative) {
+      const status = await mt5NativeService.getStatus().catch(() => ({ connected: false }));
+      if (status.connected) return true;
+    }
     return metatraderService.ping();
   }
 
   async getPrice(symbol: string): Promise<number> {
     try {
+      const isNative = await mt5NativeService.ping().catch(() => false);
+      if (isNative) {
+        const nativePrice = await mt5NativeService.getPrice(symbol).catch(() => 0);
+        if (nativePrice > 0) return nativePrice;
+      }
+
       const result = await metatraderService.getMtPrice(symbol);
       if (result.status === 'OK') {
         const bid = result.bid ?? 0;
@@ -69,6 +82,39 @@ export class MT5Adapter implements IBrokerAdapter {
       ? `${this.commentTag} ${order.comment}`.slice(0, 31)
       : this.commentTag;
 
+    // 1. Probar conector nativo si el sidecar está activo
+    const isNative = await mt5NativeService.ping().catch(() => false);
+    if (isNative) {
+      try {
+        const nativeRes = await mt5NativeService.executeOrder({
+          symbol,
+          side,
+          lot: lots,
+          sl: order.sl,
+          tp: order.tp,
+          comment,
+          magic: this.magic,
+        });
+
+        if (nativeRes.success && nativeRes.ticket) {
+          return {
+            success: true,
+            broker: this.brokerId,
+            ticket: nativeRes.ticket,
+            symbol,
+            side,
+            lot: nativeRes.volume ?? lots,
+            executedPrice: nativeRes.executedPrice,
+            brokerAccountId: this.accountId,
+            raw: nativeRes,
+          };
+        }
+      } catch {
+        /* fallback */
+      }
+    }
+
+    // 2. Fallback a ZeroMQ
     try {
       const result = side === 'buy'
         ? await metatraderService.buyMarket(symbol, lots, order.sl ?? 0, order.tp ?? 0, comment, this.magic)
@@ -95,6 +141,27 @@ export class MT5Adapter implements IBrokerAdapter {
 
   async getPositions(): Promise<BrokerPosition[]> {
     try {
+      const isNative = await mt5NativeService.ping().catch(() => false);
+      if (isNative) {
+        const nativePositions = await mt5NativeService.getPositions(this.magic).catch(() => []);
+        if (nativePositions.length > 0) {
+          return nativePositions.map((p) => ({
+            broker: this.brokerId,
+            ticket: p.ticket,
+            symbol: p.symbol,
+            side: p.side,
+            lot: p.lot,
+            openPrice: p.openPrice,
+            currentPrice: p.currentPrice,
+            profit: p.profit,
+            sl: p.sl,
+            tp: p.tp,
+            comment: p.comment,
+            brokerAccountId: this.accountId,
+          }));
+        }
+      }
+
       const result = await metatraderService.getPositions(this.magic);
       if (result.status !== 'OK' || !result.positions) return [];
       return result.positions
@@ -145,6 +212,21 @@ export class MT5Adapter implements IBrokerAdapter {
     }
 
     try {
+      const isNative = await mt5NativeService.ping().catch(() => false);
+      if (isNative) {
+        const nativeClose = await mt5NativeService.closePosition(ticket).catch(() => ({ success: false }));
+        if (nativeClose.success) {
+          return {
+            success: true,
+            broker: this.brokerId,
+            ticket,
+            symbol: position.symbol,
+            side: 'sell',
+            brokerAccountId: this.accountId,
+          };
+        }
+      }
+
       const result = await metatraderService.closePosition(Number(ticket), this.magic);
       if (result.status === 'ERROR') {
         return { success: false, broker: this.brokerId, symbol: position.symbol, side: 'sell', ticket, error: result.error };
@@ -152,11 +234,10 @@ export class MT5Adapter implements IBrokerAdapter {
       return {
         success: true,
         broker: this.brokerId,
+        ticket,
         symbol: position.symbol,
         side: 'sell',
-        ticket,
         brokerAccountId: this.accountId,
-        raw: result,
       };
     } catch (err: any) {
       return { success: false, broker: this.brokerId, symbol: position.symbol, side: 'sell', ticket, error: err.message };
@@ -164,33 +245,28 @@ export class MT5Adapter implements IBrokerAdapter {
   }
 
   async closeOwnedPositions(): Promise<OrderResult> {
-    if (!this.magic) {
-      return {
-        success: false,
-        broker: this.brokerId,
-        symbol: '',
-        side: 'sell',
-        error: 'Conecta una cuenta MetaTrader antes de cerrar posiciones.',
-      };
-    }
-    try {
-      const result = await metatraderService.closeAll(this.magic);
-      if (result.status === 'ERROR') {
-        return { success: false, broker: this.brokerId, symbol: '', side: 'sell', error: result.error };
+    const owned = await this.getPositions();
+    for (const pos of owned) {
+      if (pos.ticket) {
+        await this.closePosition(pos.ticket);
       }
-      return { success: true, broker: this.brokerId, symbol: '', side: 'sell', brokerAccountId: this.accountId, raw: result };
-    } catch (err: any) {
-      return { success: false, broker: this.brokerId, symbol: '', side: 'sell', error: err.message };
     }
+    return {
+      success: true,
+      broker: this.brokerId,
+      symbol: '',
+      side: 'sell',
+      brokerAccountId: this.accountId,
+    };
   }
 
   private ownsPosition(magic?: number, comment?: string): boolean {
     if (this.magic && magic && magic === this.magic) return true;
-    if (this.accountId) {
-      const owner = parseOwnerFromComment(comment);
-      if (owner.accountId === this.accountId && owner.userId === this.userId) return true;
+    if (this.accountId && comment && this.commentTag && comment.includes(this.commentTag)) return true;
+    if (this.accountId && comment) {
+      const parsed = parseOwnerFromComment(comment);
+      if (parsed && parsed.accountId === this.accountId) return true;
     }
-    if (!this.accountId) return true;
     return false;
   }
 }

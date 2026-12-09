@@ -17,8 +17,8 @@ describe('Paper Trading Engine & Safety Tests', () => {
   });
 
   describe('executionModeOf & Paper Trading Overrides', () => {
-    it('defaults to demo when no mode is provided', () => {
-      expect(executionModeOf({}, 'mainnet')).toBe('demo');
+    it('defaults to live on mainnet when no mode is provided', () => {
+      expect(executionModeOf({}, 'mainnet')).toBe('live');
     });
 
     it('returns live when explicitly configured and environment is normal', () => {

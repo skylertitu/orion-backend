@@ -53,8 +53,11 @@ class MetaTraderService {
   async ping(): Promise<boolean> {
     try {
       const response = await this.sendCommand({ action: 'PING' });
-      return response.status === 'PONG';
+      const ok = response.status === 'PONG';
+      this.connected = ok;
+      return ok;
     } catch {
+      this.connected = false;
       return false;
     }
   }
@@ -168,3 +171,4 @@ class MetaTraderService {
 }
 
 export const metatraderService = new MetaTraderService();
+

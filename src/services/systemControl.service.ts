@@ -1,4 +1,4 @@
-import sequelize from '../config/database';
+﻿import sequelize from '../config/database';
 import { isFirebaseAdminReady, isFirebaseAuthReady } from '../config/firebase';
 import { LUCY_INTEGRATION } from '../integrations/lucy/lucy.pending';
 import { metatraderService } from '../integrations/metatrader/mt.service';
@@ -228,7 +228,7 @@ export async function getSystemStatus(): Promise<{
         health = 'pending';
         detail =
           mt?.message ||
-          'Adjunta OrionBridge en un gráfico de MT4/MT5. El puente está listo, el EA no contestó el PING.';
+          'Conector nativo MT5 listo en PC. Inicia sesión en Conexiones.';
       }
     } else if (mod.id === 'indicators') {
       health = database ? 'ok' : 'down';

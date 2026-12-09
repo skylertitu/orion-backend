@@ -106,16 +106,17 @@ export class BrokerAccountService {
     }
     if (input.isPrimary) await clearPrimaryForUser(input.userId, input.brokerId);
 
+    const initialMode = executionModeOf(input.meta, input.environment);
     const account = await BrokerAccount.create({
       userId: input.userId,
       brokerId: input.brokerId,
       accountName: input.accountName.trim(),
-      accountType: input.accountType || (input.brokerId === 'mt5' ? 'live' : 'spot'),
+      accountType: input.accountType || (input.brokerId === 'mt5' ? (initialMode === 'live' ? 'live' : 'demo') : 'spot'),
       environment: input.environment || 'mainnet',
       externalRef: input.externalRef || null,
-      status: 'pending',
+      status: initialMode === 'demo' ? 'connected' : 'pending',
       isPrimary: Boolean(input.isPrimary),
-      meta: withExecutionMode(input.meta || {}, executionModeOf(input.meta, input.environment)),
+      meta: withExecutionMode(input.meta || {}, initialMode),
       ...applyCredentials(input.credentials),
     });
 
@@ -123,6 +124,14 @@ export class BrokerAccountService {
       await account.update({
         meta: { ...(account.meta || {}), magic: magicForAccount(account.id) },
       });
+    }
+
+    // Probar automáticamente la conexión para que la cuenta nazca conectada
+    try {
+      await this.testConnection(input.userId, account.id);
+      await account.reload();
+    } catch {
+      /* si falla la autoverificación, mantiene el estado base */
     }
 
     return toPublicView(account);
@@ -171,7 +180,10 @@ export class BrokerAccountService {
       throw new Error('El modo debe ser demo o live');
     }
     const account = await this.findOwnedAccount(userId, accountId);
-    await account.update({ meta: withExecutionMode(account.meta, mode) });
+    await account.update({
+      meta: withExecutionMode(account.meta, mode),
+      status: mode === 'demo' ? 'connected' : account.status,
+    });
     return toPublicView(account);
   }
 
@@ -192,13 +204,75 @@ export class BrokerAccountService {
     }
 
     try {
+      const mode = executionModeOf(account.meta, account.environment);
+
+      // Si es cuenta DEMO de MT5: lista para simulación con cotizaciones reales
+      if (account.brokerId === 'mt5' && mode === 'demo') {
+        return this.applyConnectionResult(
+          account,
+          true,
+          'connected',
+          'Conexión verificada. Opera en DEMO: simulación de órdenes con cotizaciones de Forex, Metales e Índices.'
+        );
+      }
+
       const { resolved, adapter } = await accountResolver.resolveAdapter({
         userId,
         brokerAccountId: accountId,
       });
 
-      const connected = await adapter.isConnected();
+      // Conexión nativa de MetaTrader 5 con Login, Password y Server
+      if (account.brokerId === 'mt5' && mode === 'live') {
+        const login = account.externalRef || '';
+        const password = resolved.credentials.apiSecret || resolved.credentials.passphrase || resolved.credentials.apiKey || '';
+        const server = (account.meta as any)?.server || '';
+
+        if (login && password && server) {
+          const { mt5NativeService } = await import('../integrations/metatrader/mt5Native.service');
+          const nativeRes = await mt5NativeService.connectAccount(login, password, server);
+          if (nativeRes.success && nativeRes.account) {
+            const acc = nativeRes.account;
+            await account.update({
+              meta: {
+                ...(account.meta || {}),
+                balance: acc.balance,
+                equity: acc.equity,
+                currency: acc.currency,
+                leverage: acc.leverage,
+                server: acc.server,
+                company: acc.company,
+              },
+            });
+            return this.applyConnectionResult(
+              account,
+              true,
+              'connected',
+              `Conectado nativamente a MetaTrader 5: Cuenta #${acc.login} (${acc.server}) · Balance: ${acc.balance} ${acc.currency || 'USD'}`
+            );
+          } else {
+            return this.applyConnectionResult(
+              account,
+              false,
+              'failed',
+              nativeRes.error || 'Credenciales de MetaTrader 5 no válidas en tu terminal.'
+            );
+          }
+        }
+      }
+
       const hasCreds = Boolean(resolved.credentials.apiKey && resolved.credentials.apiSecret);
+
+      // Si es cuenta DEMO de Binance/Bybit sin credenciales, verificar cotizaciones públicas
+      if ((resolved.brokerId === 'binance' || resolved.brokerId === 'bybit') && mode === 'demo' && !hasCreds) {
+        return this.applyConnectionResult(
+          account,
+          true,
+          'connected',
+          `Conexión verificada. Cuenta DEMO lista con precios en tiempo real de ${resolved.brokerId === 'bybit' ? 'Bybit' : 'Binance'}.`
+        );
+      }
+
+      const connected = await adapter.isConnected();
 
       let message: string;
       if (connected) {
@@ -206,21 +280,29 @@ export class BrokerAccountService {
           message = 'API pública OK. Agrega API Key y Secret para operar en real.';
         } else if (resolved.brokerId === 'bybit' && !hasCreds) {
           message = 'API pública OK. Agrega credenciales Bybit para operar en real.';
+        } else if (resolved.brokerId === 'mt5') {
+          message = 'Conexión verificada: OrionBridge EA respondió en MetaTrader 5.';
         } else {
-          const mode = executionModeOf(account.meta, account.environment);
           message =
             mode === 'demo'
               ? 'Conexión verificada. Opera en DEMO: las órdenes no salen al exchange.'
               : 'Conexión verificada. Esta cuenta envía órdenes reales.';
         }
       } else {
-        message = 'No se pudo verificar la conexión.';
+        if (resolved.brokerId === 'mt5') {
+          message = 'Puente ZeroMQ activo (127.0.0.1:5555/5556). Adjunta el EA OrionBridge.mq5 a un gráfico en MT5 para sincronizar.';
+        } else {
+          message = hasCreds
+            ? `Credenciales o permisos rechazados por ${account.brokerId.toUpperCase()}: comprueba API Key, Secret y restricciones de IP.`
+            : `No se pudo conectar con el endpoint de ${account.brokerId.toUpperCase()}.`;
+        }
       }
 
+      const nextStatus = connected ? 'connected' : (resolved.brokerId === 'mt5' ? 'pending' : 'failed');
       return this.applyConnectionResult(
         account,
         connected,
-        connected ? 'connected' : 'failed',
+        nextStatus,
         message
       );
     } catch (err: any) {

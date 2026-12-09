@@ -1,0 +1,358 @@
+"""
+MetaTrader 5 Native Desktop Sidecar for Orion
+Se conecta directamente a la terminal MT5 de Windows usando la librería oficial MetaTrader5 de MetaQuotes.
+Permite autenticación directa con Login, Contraseña y Servidor (sin EAs en gráficos).
+"""
+
+import sys
+import json
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+import MetaTrader5 as mt5
+
+PORT = 5558
+
+class MT5Manager:
+    _instance = None
+
+    def __init__(self):
+        self.connected_login = None
+        self.connected_server = None
+        self.is_connected = False
+
+    def initialize_terminal(self):
+        if not mt5.initialize():
+            return False, f"Fallo al inicializar terminal MT5: {mt5.last_error()}"
+        return True, "Terminal MT5 inicializada"
+
+    def login(self, login: int, password: str = "", server: str = ""):
+        # Inicializar MT5 si no lo está
+        init_ok = mt5.initialize()
+        if not init_ok:
+            # Intentar con parámetros directos
+            if not mt5.initialize(login=int(login), password=password, server=server):
+                err = mt5.last_error()
+                return False, f"No se pudo iniciar MetaTrader 5: {err}"
+
+        # Realizar login en la cuenta
+        if password and server:
+            authorized = mt5.login(login=int(login), password=password, server=server)
+        else:
+            authorized = mt5.login(login=int(login))
+
+        if not authorized:
+            err = mt5.last_error()
+            self.is_connected = False
+            return False, f"Credenciales incorrectas o error de conexión MT5: {err}"
+
+        info = mt5.account_info()
+        self.connected_login = login
+        self.connected_server = server
+        self.is_connected = True
+
+        acc_data = {}
+        if info is not None:
+            acc_data = {
+                "login": info.login,
+                "server": info.server,
+                "balance": info.balance,
+                "equity": info.equity,
+                "profit": info.profit,
+                "currency": info.currency,
+                "leverage": info.leverage,
+                "name": info.name,
+                "company": info.company,
+                "trade_mode": "demo" if info.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO else "real"
+            }
+
+        return True, acc_data
+
+    def get_status(self):
+        term = mt5.terminal_info()
+        acc = mt5.account_info()
+        connected = bool(term and term.connected and acc)
+        return {
+            "connected": connected,
+            "terminal": {
+                "connected": bool(term.connected) if term else False,
+                "trade_allowed": bool(term.trade_allowed) if term else False,
+                "name": term.name if term else "",
+                "path": term.path if term else ""
+            } if term else None,
+            "account": {
+                "login": acc.login,
+                "server": acc.server,
+                "balance": acc.balance,
+                "equity": acc.equity,
+                "currency": acc.currency,
+                "trade_mode": "demo" if acc.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO else "real"
+            } if acc else None
+        }
+
+    def get_price(self, symbol: str):
+        symbol = symbol.upper()
+        mt5.symbol_select(symbol, True)
+        tick = mt5.symbol_info_tick(symbol)
+        if not tick:
+            return None, f"Símbolo {symbol} no disponible en el broker"
+        return {
+            "symbol": symbol,
+            "bid": tick.bid,
+            "ask": tick.ask,
+            "price": (tick.bid + tick.ask) / 2
+        }, None
+
+    def execute_order(self, symbol: str, side: str, volume: float, sl: float = 0.0, tp: float = 0.0, comment: str = "Orion", magic: int = 20261029):
+        symbol = symbol.upper()
+        side = side.lower()
+        mt5.symbol_select(symbol, True)
+        tick = mt5.symbol_info_tick(symbol)
+        if not tick:
+            return False, f"No se pudo obtener precio para {symbol}"
+
+        order_type = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
+        price = tick.ask if side == "buy" else tick.bid
+
+        # Normalizar volumen
+        sym_info = mt5.symbol_info(symbol)
+        if sym_info:
+            step = sym_info.volume_step or 0.01
+            volume = round(round(volume / step) * step, 2)
+            if volume < sym_info.volume_min:
+                volume = sym_info.volume_min
+
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": float(volume),
+            "type": order_type,
+            "price": price,
+            "deviation": 20,
+            "magic": int(magic),
+            "comment": comment[:31],
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+
+        if sl > 0:
+            request["sl"] = float(sl)
+        if tp > 0:
+            request["tp"] = float(tp)
+
+        result = mt5.order_send(request)
+        if result is None:
+            return False, f"Error al enviar orden: {mt5.last_error()}"
+
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            # Reintentar con ORDER_FILLING_RETURN si IOC fue rechazado
+            if result.retcode == 10030: # Unsupported filling mode
+                request["type_filling"] = mt5.ORDER_FILLING_RETURN
+                result = mt5.order_send(request)
+
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            return False, f"MT5 rechazó la orden (retcode {result.retcode}): {result.comment}"
+
+        return True, {
+            "ticket": result.order or result.deal,
+            "symbol": symbol,
+            "side": side,
+            "volume": result.volume,
+            "price": result.price,
+            "comment": result.comment
+        }
+
+    def get_positions(self, magic: int = None):
+        positions = mt5.positions_get()
+        if positions is None:
+            return []
+
+        res = []
+        for p in positions:
+            if magic and p.magic != magic:
+                continue
+            res.append({
+                "ticket": p.ticket,
+                "symbol": p.symbol,
+                "side": "buy" if p.type == mt5.ORDER_TYPE_BUY else "sell",
+                "lot": p.volume,
+                "openPrice": p.price_open,
+                "currentPrice": p.price_current,
+                "profit": p.profit,
+                "sl": p.sl,
+                "tp": p.tp,
+                "magic": p.magic,
+                "comment": p.comment,
+                "time": p.time
+            })
+        return res
+
+    def close_position(self, ticket: int):
+        positions = mt5.positions_get(ticket=ticket)
+        if not positions:
+            return False, f"Posición #{ticket} no encontrada en MT5"
+
+        pos = positions[0]
+        sym = pos.symbol
+        side = "sell" if pos.type == mt5.ORDER_TYPE_BUY else "buy"
+        tick = mt5.symbol_info_tick(sym)
+        if not tick:
+            return False, f"No se pudo obtener precio para cerrar {sym}"
+
+        price = tick.bid if side == "sell" else tick.ask
+        close_type = mt5.ORDER_TYPE_SELL if side == "sell" else mt5.ORDER_TYPE_BUY
+
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "position": pos.ticket,
+            "symbol": sym,
+            "volume": pos.volume,
+            "type": close_type,
+            "price": price,
+            "deviation": 20,
+            "magic": pos.magic,
+            "comment": "Orion Close",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+
+        result = mt5.order_send(request)
+        if result is None:
+            return False, f"Error al cerrar posición: {mt5.last_error()}"
+
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            if result.retcode == 10030:
+                request["type_filling"] = mt5.ORDER_FILLING_RETURN
+                result = mt5.order_send(request)
+
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            return False, f"MT5 rechazó el cierre (retcode {result.retcode}): {result.comment}"
+
+        return True, {
+            "ticket": result.order or result.deal,
+            "closed_ticket": ticket,
+            "price": result.price
+        }
+
+manager = MT5Manager()
+
+class MT5Handler(BaseHTTPRequestHandler):
+    def _send(self, status: int, data: dict):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode("utf-8"))
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+
+        if path == "/status":
+            status = manager.get_status()
+            self._send(200, {"success": True, "data": status})
+        elif path == "/price":
+            sym = query.get("symbol", [""])[0]
+            if not sym:
+                self._send(400, {"success": False, "error": "symbol requerido"})
+                return
+            price_data, err = manager.get_price(sym)
+            if err:
+                self._send(400, {"success": False, "error": err})
+            else:
+                self._send(200, {"success": True, "data": price_data})
+        elif path == "/positions":
+            magic = int(query.get("magic", [0])[0]) or None
+            positions = manager.get_positions(magic)
+            self._send(200, {"success": True, "data": positions})
+        else:
+            self._send(404, {"success": False, "error": "Ruta no encontrada"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        length = int(self.headers.get("Content-Length", 0))
+        body = {}
+        if length > 0:
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception as e:
+                self._send(400, {"success": False, "error": f"JSON inválido: {e}"})
+                return
+
+        if path == "/connect":
+            login = body.get("login")
+            password = body.get("password", "")
+            server = body.get("server", "")
+            if not login:
+                self._send(400, {"success": False, "error": "Login requerido"})
+                return
+
+            ok, res = manager.login(int(login), password, server)
+            if ok:
+                self._send(200, {"success": True, "data": res, "message": "Conectado a MetaTrader 5"})
+            else:
+                self._send(400, {"success": False, "error": res})
+
+        elif path == "/order":
+            symbol = body.get("symbol")
+            side = body.get("side")
+            volume = float(body.get("lot") or body.get("volume") or 0.01)
+            sl = float(body.get("sl") or 0.0)
+            tp = float(body.get("tp") or 0.0)
+            comment = str(body.get("comment") or "Orion")
+            magic = int(body.get("magic") or 20261029)
+
+            if not symbol or not side:
+                self._send(400, {"success": False, "error": "symbol y side requeridos"})
+                return
+
+            ok, res = manager.execute_order(symbol, side, volume, sl, tp, comment, magic)
+            if ok:
+                self._send(200, {"success": True, "data": res})
+            else:
+                self._send(400, {"success": False, "error": res})
+        else:
+            self._send(404, {"success": False, "error": "Ruta no encontrada"})
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        parts = parsed.path.strip("/").split("/")
+        # /positions/:ticket
+        if len(parts) == 2 and parts[0] == "positions":
+            try:
+                ticket = int(parts[1])
+                ok, res = manager.close_position(ticket)
+                if ok:
+                    self._send(200, {"success": True, "data": res})
+                else:
+                    self._send(400, {"success": False, "error": res})
+            except Exception as e:
+                self._send(400, {"success": False, "error": str(e)})
+        else:
+            self._send(404, {"success": False, "error": "Ruta no encontrada"})
+
+def run():
+    manager.initialize_terminal()
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), MT5Handler)
+    print(f"[MT5-Sidecar] Servidor nativo de MetaTrader 5 iniciado en http://127.0.0.1:{PORT}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        mt5.shutdown()
+        server.server_close()
+
+if __name__ == "__main__":
+    run()
+

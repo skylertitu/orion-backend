@@ -1,29 +1,47 @@
-# Solo backend API. No reemplaza Render ni `pnpm dev` local.
+# Orion Backend — API y Worker independientes
 # Uso: docker compose up --build
 #
-# Variables: copia .env.example → .env (o pásalas en environment).
-# DATABASE_URL puede seguir siendo Neon/Render (recomendado) o un Postgres local.
+# Variables: copia .env.example → .env
+# DATABASE_URL puede seguir siendo Neon/Render o un Postgres local.
 
 services:
   api:
     build: .
     container_name: orion-api
+    command: ["node", "dist/app.js"]
     ports:
       - "${ORION_API_PORT:-3008}:3008"
     env_file:
       - path: .env
         required: false
     environment:
-      # development en Docker local (evita exigir ENCRYPTION_KEY como en Render)
-      NODE_ENV: development
+      NODE_ENV: production
       PORT: "3008"
-      # MT5/ZeroMQ no se usa dentro del contenedor por defecto
+      WORKER_STANDALONE: "true"
       MT_ENABLED: "${MT_ENABLED:-false}"
       CCXT_ENABLED: "${CCXT_ENABLED:-true}"
       LUCY_MODE: "${LUCY_MODE:-off}"
       CORS_ORIGIN: "${CORS_ORIGIN:-http://localhost:3000}"
       APP_URL: "${APP_URL:-http://localhost:3000}"
       DB_SYNC: "${DB_SYNC:-safe}"
-      # Si falta en .env, valor solo para práctica local (cámbialo en producción)
       ENCRYPTION_KEY: "${ENCRYPTION_KEY:-orion-docker-local-encryption-key-32b}"
     restart: unless-stopped
+
+  worker:
+    build: .
+    container_name: orion-worker
+    command: ["node", "dist/worker.js"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      WORKER_ENABLED: "true"
+      WORKER_CYCLE_SECONDS: "${WORKER_CYCLE_SECONDS:-30}"
+      MT_ENABLED: "${MT_ENABLED:-false}"
+      CCXT_ENABLED: "${CCXT_ENABLED:-true}"
+      LUCY_MODE: "${LUCY_MODE:-off}"
+      ENCRYPTION_KEY: "${ENCRYPTION_KEY:-orion-docker-local-encryption-key-32b}"
+    restart: unless-stopped
+    depends_on:
+      - api

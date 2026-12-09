@@ -44,6 +44,7 @@ export const executeOrder = async (req: Request, res: Response) => {
       return res.status(400).json(response);
     }
 
+    const clientOrderId = req.body.clientOrderId || `orion_man_u${userId}_${Date.now()}`;
     const order: UnifiedOrder = {
       broker: broker as BrokerId,
       symbol,
@@ -55,6 +56,7 @@ export const executeOrder = async (req: Request, res: Response) => {
       comment,
       userId,
       brokerAccountId: brokerAccountId ? Number(brokerAccountId) : undefined,
+      clientOrderId,
     };
 
     const result = await tradingEngine.execute(order);
@@ -63,6 +65,33 @@ export const executeOrder = async (req: Request, res: Response) => {
       logger.error(
         `[engine] Error al enviar orden ${order.side} ${order.symbol} en ${order.broker}: ${result.error}`
       );
+      if (userId) {
+        try {
+          await Trade.create({
+            userId,
+            strategyId: null,
+            brokerAccountId: result.brokerAccountId ?? order.brokerAccountId ?? null,
+            broker: order.broker,
+            symbol: order.symbol.toUpperCase(),
+            side: order.side,
+            quantity: order.quantity ?? null,
+            lot: order.lot ?? null,
+            ticket: result.ticket != null ? String(result.ticket) : null,
+            status: 'failed',
+            entryPrice: result.executedPrice || 0,
+            openedAt: new Date(),
+            closedAt: new Date(),
+            closeReason: result.error || 'Rechazada por el broker',
+            raw: {
+              ...(result.raw || {}),
+              clientOrderId,
+              error: result.error,
+            },
+          });
+        } catch (err: unknown) {
+          logger.warn(`[engine] Orden fallida pero no se persistió: ${err instanceof Error ? err.message : err}`);
+        }
+      }
       response.success = false;
       response.error = result.error;
       response.data = result;
@@ -84,7 +113,12 @@ export const executeOrder = async (req: Request, res: Response) => {
           status: 'open',
           entryPrice: result.executedPrice || 0,
           openedAt: new Date(),
-          raw: result.raw || null,
+          raw: {
+            ...(result.raw || {}),
+            clientOrderId,
+            sl: order.sl ?? null,
+            tp: order.tp ?? null,
+          },
         });
       } catch (err: unknown) {
         logger.warn(`[engine] Orden ok pero no se persistió: ${err instanceof Error ? err.message : err}`);
@@ -154,6 +188,78 @@ export const closePosition = async (req: Request, res: Response) => {
     res.json(response);
   } catch (err: any) {
     logger.error(`[engine] Error al cerrar posición: ${err.message || err}`);
+    response.success = false;
+    response.error = err.message;
+    res.status(500).json(response);
+  }
+};
+
+export const closeAllPositions = async (req: Request, res: Response) => {
+  const response: ApiResponse = { success: true };
+  try {
+    const userId = getUserId(req);
+    if (!userId) {
+      response.success = false;
+      response.error = 'Usuario no autenticado';
+      return res.status(401).json(response);
+    }
+    const broker = (req.body?.broker || req.query?.broker) as BrokerId | undefined;
+    const brokerAccountId = (req.body?.brokerAccountId || req.query?.brokerAccountId)
+      ? Number(req.body?.brokerAccountId || req.query?.brokerAccountId)
+      : undefined;
+
+    const result = await tradingEngine.closeAllPositions(userId, broker, brokerAccountId);
+
+    logger.info(
+      `[engine] Cierre masivo ejecutado para userId=${userId}: total=${result.total}, cerradas=${result.closed}, fallidas=${result.failed}`
+    );
+    response.data = result;
+    res.json(response);
+  } catch (err: any) {
+    logger.error(`[engine] Error en cierre masivo de posiciones: ${err.message || err}`);
+    response.success = false;
+    response.error = err.message;
+    res.status(500).json(response);
+  }
+};
+
+export const modifyPosition = async (req: Request, res: Response) => {
+  const response: ApiResponse = { success: true };
+  try {
+    const userId = getUserId(req);
+    if (!userId) {
+      response.success = false;
+      response.error = 'Usuario no autenticado';
+      return res.status(401).json(response);
+    }
+    const { broker, ticket } = req.params;
+    const { sl, tp } = req.body || {};
+    const brokerAccountId = req.query.brokerAccountId || req.body?.brokerAccountId
+      ? Number(req.query.brokerAccountId || req.body?.brokerAccountId)
+      : undefined;
+
+    const result = await tradingEngine.modifyPosition({
+      brokerId: broker as BrokerId,
+      ticket: String(ticket),
+      userId,
+      brokerAccountId,
+      sl: sl !== undefined ? (sl === null ? null : Number(sl)) : undefined,
+      tp: tp !== undefined ? (tp === null ? null : Number(tp)) : undefined,
+    });
+
+    if (!result.success) {
+      response.success = false;
+      response.error = result.error;
+      return res.status(400).json(response);
+    }
+
+    logger.info(
+      `[engine] Posición modificada ${broker} ticket=${ticket} sl=${sl ?? '-'} tp=${tp ?? '-'}`
+    );
+    response.data = result.data;
+    res.json(response);
+  } catch (err: any) {
+    logger.error(`[engine] Error al modificar posición: ${err.message || err}`);
     response.success = false;
     response.error = err.message;
     res.status(500).json(response);
