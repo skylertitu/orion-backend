@@ -2,6 +2,9 @@ import { Request, Response } from 'express';
 import { metatraderService } from '../integrations/metatrader/mt.service';
 import { accountResolver } from '../engine/AccountResolver';
 import { MT5Adapter } from '../engine/adapters/MT5Adapter';
+import { tradingEngine } from '../engine/TradingEngine';
+import { assertCanOpen, recordBrokerResult } from '../services/risk.service';
+import { Trade } from '../models';
 import { ApiResponse } from '../types';
 
 function getUserId(req: Request): number | undefined {
@@ -117,17 +120,104 @@ export const executeMtOrder = async (req: Request, res: Response) => {
       return res.status(400).json(response);
     }
 
-    const adapter = await resolveUserMtAdapter(req);
-    const result = await adapter.executeOrder({
+    const userId = getUserId(req);
+    if (!userId) {
+      response.success = false;
+      response.error = 'No autenticado';
+      return res.status(401).json(response);
+    }
+    const lotNum = Number(lots);
+    if (!Number.isFinite(lotNum) || lotNum <= 0) {
+      response.success = false;
+      response.error = 'lots debe ser mayor a 0';
+      return res.status(400).json(response);
+    }
+
+    const sym = String(symbol).toUpperCase();
+    const side = String(type).toLowerCase() as 'buy' | 'sell';
+    const refPrice = await tradingEngine.getPrice('mt5', sym, userId).catch(() => 0);
+    const riskCheck = await assertCanOpen({
+      notionalUsd: refPrice > 0 ? lotNum * refPrice : 0,
+      symbol: sym,
+      userId,
+    });
+    if (!riskCheck.ok) {
+      response.success = false;
+      response.error = `Bloqueado por riesgo: ${riskCheck.reason}`;
+      return res.status(403).json(response);
+    }
+
+    const clientOrderId = req.body.clientOrderId || `orion_mt5_u${userId}_${Date.now()}`;
+    const pendingTrade = await Trade.create({
+      userId,
+      strategyId: null,
+      brokerAccountId: null,
       broker: 'mt5',
-      symbol: String(symbol).toUpperCase(),
-      side: String(type).toLowerCase() as 'buy' | 'sell',
-      lot: Number(lots),
+      symbol: sym,
+      side,
+      quantity: null,
+      lot: lotNum,
+      ticket: null,
+      status: 'pending',
+      entryPrice: refPrice || 0,
+      openedAt: new Date(),
+      raw: { source: 'manual', clientOrderId, sl: sl ? Number(sl) : null, tp: tp ? Number(tp) : null },
+    }).catch(() => null);
+
+    const result = await tradingEngine.execute({
+      broker: 'mt5',
+      symbol: sym,
+      side,
+      lot: lotNum,
       sl: sl ? Number(sl) : undefined,
       tp: tp ? Number(tp) : undefined,
       comment,
-      userId: getUserId(req),
+      userId,
+      clientOrderId,
+      pendingTradeId: pendingTrade?.id,
+      notionalUsd: refPrice > 0 ? lotNum * refPrice : 0,
+      skipRiskCheck: true,
     });
+    await recordBrokerResult(result.success, result.error).catch(() => {});
+
+    if (!result.success && result.uncertain && pendingTrade) {
+      await pendingTrade
+        .update({
+          raw: {
+            ...(result.raw || {}),
+            source: 'manual',
+            clientOrderId,
+            ambiguousNetwork: true,
+            error: result.error || null,
+          },
+        })
+        .catch(() => {});
+      response.success = false;
+      response.error = 'Respuesta incierta de MetaTrader 5. La orden quedó pendiente para reconciliación.';
+      response.data = result;
+      return res.status(504).json(response);
+    }
+
+    if (pendingTrade) {
+      await pendingTrade
+        .update({
+          brokerAccountId: result.brokerAccountId ?? null,
+          ticket: result.ticket != null ? String(result.ticket) : null,
+          status: result.success ? 'open' : 'failed',
+          entryPrice: result.executedPrice || refPrice || 0,
+          closedAt: result.success ? null : new Date(),
+          closeReason: result.success ? null : (result.error || 'MetaTrader rechazó la orden').slice(0, 80),
+          raw: {
+            ...(result.raw || {}),
+            source: 'manual',
+            clientOrderId,
+            sl: sl ? Number(sl) : null,
+            tp: tp ? Number(tp) : null,
+            error: result.error || null,
+          },
+        })
+        .catch(() => {});
+    }
 
     if (!result.success) {
       response.success = false;

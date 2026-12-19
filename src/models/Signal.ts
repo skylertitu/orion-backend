@@ -3,7 +3,7 @@ import sequelize from '../config/database';
 
 export interface SignalAttributes {
   id?: number;
-  strategyId: number;
+  strategyId?: number | null;
   userId: number;
   symbol: string;
   action: string;
@@ -12,7 +12,7 @@ export interface SignalAttributes {
   indicators: object;
   price: number;
   executed: boolean;
-  source?: 'strategy' | 'lucy' | 'manual';
+  source?: 'strategy' | 'lucy' | 'manual' | 'external';
   brokerAccountId?: number | null;
   lucyRunId?: string | null;
   decision?: object | null;
@@ -21,7 +21,7 @@ export interface SignalAttributes {
 
 class Signal extends Model<SignalAttributes> implements SignalAttributes {
   public id!: number;
-  public strategyId!: number;
+  public strategyId!: number | null;
   public userId!: number;
   public symbol!: string;
   public action!: string;
@@ -30,7 +30,7 @@ class Signal extends Model<SignalAttributes> implements SignalAttributes {
   public indicators!: object;
   public price!: number;
   public executed!: boolean;
-  public source!: 'strategy' | 'lucy' | 'manual';
+  public source!: 'strategy' | 'lucy' | 'manual' | 'external';
   public brokerAccountId!: number | null;
   public lucyRunId!: string | null;
   public decision!: object | null;
@@ -47,7 +47,7 @@ Signal.init(
     },
     strategyId: {
       type: DataTypes.INTEGER,
-      allowNull: false,
+      allowNull: true,
     },
     userId: {
       type: DataTypes.INTEGER,

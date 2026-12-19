@@ -28,6 +28,12 @@ export interface UnifiedOrder {
   brokerAccountId?: number;
   /** ID de idempotencia del cliente para evitar ejecuciones duplicadas en el exchange */
   clientOrderId?: string;
+  /** ID del registro Trade en estado 'pending' (Write-Ahead) del llamador actual */
+  pendingTradeId?: number;
+  /** Valor nocional estimado en USD (si el llamador ya lo calculó) */
+  notionalUsd?: number;
+  /** Solo true para órdenes de cierre/reducción o cuando el llamador ya validó riesgo explícitamente */
+  skipRiskCheck?: boolean;
 }
 
 /**
@@ -44,6 +50,8 @@ export interface OrderResult {
   lot?: number;
   executedPrice?: number;
   error?: string;
+  /** true cuando hubo timeout/error de red ambiguo tras enviar la orden (NO reintentar a ciegas) */
+  uncertain?: boolean;
   brokerAccountId?: number;
   raw?: any;
 }

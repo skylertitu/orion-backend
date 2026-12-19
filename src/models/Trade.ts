@@ -14,7 +14,7 @@ class Trade extends Model<TradeAttributes> implements TradeAttributes {
   public quantity!: number | null;
   public lot!: number | null;
   public ticket!: string | null;
-  public status!: 'open' | 'closed' | 'failed';
+  public status!: 'pending' | 'open' | 'closed' | 'failed';
   public entryPrice!: number;
   public exitPrice!: number | null;
   public openedAt!: Date;

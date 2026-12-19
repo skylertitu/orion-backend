@@ -45,41 +45,118 @@ export class OrderExecutor {
     }
 
     const clientOrderId = `orion_st${strategy.id}_u${strategy.userId}_${Date.now()}`;
+    const slPrice =
+      config.stop_loss_pct && config.stop_loss_pct > 0 && price > 0
+        ? Number(
+            (side === 'buy'
+              ? price * (1 - config.stop_loss_pct / 100)
+              : price * (1 + config.stop_loss_pct / 100)
+            ).toFixed(price >= 10 ? 4 : 8)
+          )
+        : undefined;
+    const tpPrice =
+      config.take_profit_pct && config.take_profit_pct > 0 && price > 0
+        ? Number(
+            (side === 'buy'
+              ? price * (1 + config.take_profit_pct / 100)
+              : price * (1 - config.take_profit_pct / 100)
+            ).toFixed(price >= 10 ? 4 : 8)
+          )
+        : undefined;
+
     const order: UnifiedOrder = {
       broker: config.broker as BrokerId,
       symbol: config.symbol,
       side,
       quantity: config.quantity,
+      sl: slPrice,
+      tp: tpPrice,
       userId: strategy.userId,
       brokerAccountId: config.brokerAccountId,
       clientOrderId,
     };
+
+    // Write-Ahead: persistir registro pending antes de enviar al broker
+    let pendingTrade: Trade | null = null;
+    try {
+      pendingTrade = await Trade.create({
+        userId: strategy.userId,
+        strategyId: strategy.id,
+        brokerAccountId: config.brokerAccountId ?? null,
+        broker: config.broker,
+        symbol: config.symbol,
+        side,
+        quantity: config.quantity ?? null,
+        ticket: null,
+        status: 'pending',
+        entryPrice: price,
+        openedAt: new Date(),
+        raw: {
+          source: fromLucy ? 'lucy' : 'strategy',
+          clientOrderId,
+          sl: slPrice ?? null,
+          tp: tpPrice ?? null,
+        },
+      });
+    } catch (err: any) {
+      workerLogger.warn(`[OrderExecutor] No se pudo crear Trade pending: ${err.message}`);
+    }
+
+    order.pendingTradeId = pendingTrade?.id;
+    order.notionalUsd = notional;
+    order.skipRiskCheck = true;
 
     const result = await tradingEngine.execute(order);
     await recordBrokerResult(result.success, result.error);
     if (!result.success) {
       workerLogger.error(`[OrderExecutor] Error abriendo orden: ${result.error}`);
       errors.push(`Open ${config.symbol}: ${result.error}`);
+      if (result.uncertain && pendingTrade) {
+        await pendingTrade
+          .update({
+            raw: {
+              ...(result.raw || {}),
+              source: fromLucy ? 'lucy' : 'strategy',
+              clientOrderId,
+              sl: slPrice ?? null,
+              tp: tpPrice ?? null,
+              ambiguousNetwork: true,
+              error: result.error,
+            },
+          })
+          .catch(() => {});
+        return;
+      }
+      const failedPatch = {
+        brokerAccountId: result.brokerAccountId ?? config.brokerAccountId ?? null,
+        status: 'failed' as const,
+        entryPrice: price,
+        closedAt: new Date(),
+        closeReason: (result.error || 'Rechazada por el broker').slice(0, 80),
+        raw: {
+          ...(result.raw || {}),
+          source: fromLucy ? 'lucy' : 'strategy',
+          clientOrderId,
+          sl: slPrice ?? null,
+          tp: tpPrice ?? null,
+          error: result.error,
+        },
+      };
       try {
-        await Trade.create({
-          userId: strategy.userId,
-          strategyId: strategy.id,
-          brokerAccountId: config.brokerAccountId ?? null,
-          broker: config.broker,
-          symbol: config.symbol,
-          side,
-          quantity: config.quantity ?? null,
-          status: 'failed',
-          entryPrice: price,
-          openedAt: new Date(),
-          closedAt: new Date(),
-          closeReason: result.error || 'Rechazada por el broker',
-          raw: {
-            ...(result.raw || {}),
-            clientOrderId,
-            error: result.error,
-          },
-        });
+        if (pendingTrade) {
+          await pendingTrade.update(failedPatch);
+        } else {
+          await Trade.create({
+            userId: strategy.userId,
+            strategyId: strategy.id,
+            broker: config.broker,
+            symbol: config.symbol,
+            side,
+            quantity: config.quantity ?? null,
+            openedAt: new Date(),
+            ...failedPatch,
+          });
+        }
       } catch (err: any) {
         workerLogger.warn(`[OrderExecutor] No se pudo persistir trade fallido: ${err.message}`);
       }
@@ -109,27 +186,38 @@ export class OrderExecutor {
     });
     if (lastSignal) await lastSignal.update({ executed: true });
 
-    let tradeId: number | undefined;
+    let tradeId: number | undefined = pendingTrade?.id;
+    const openPatch = {
+      brokerAccountId: result.brokerAccountId ?? config.brokerAccountId ?? null,
+      signalId: lastSignal?.id ?? null,
+      ticket: result.ticket != null ? String(result.ticket) : null,
+      status: 'open' as const,
+      entryPrice: result.executedPrice || price,
+      raw: {
+        ...(result.raw || {}),
+        source: fromLucy ? 'lucy' : 'strategy',
+        clientOrderId,
+        sl: slPrice ?? null,
+        tp: tpPrice ?? null,
+      },
+    };
     try {
-      const trade = await Trade.create({
-        userId: strategy.userId,
-        strategyId: strategy.id,
-        brokerAccountId: config.brokerAccountId ?? null,
-        signalId: lastSignal?.id ?? null,
-        broker: config.broker,
-        symbol: config.symbol,
-        side,
-        quantity: config.quantity ?? null,
-        ticket: result.ticket != null ? String(result.ticket) : null,
-        status: 'open',
-        entryPrice: result.executedPrice || price,
-        openedAt: new Date(),
-        raw: {
-          ...(result.raw || {}),
-          clientOrderId,
-        },
-      });
-      tradeId = trade.id;
+      if (pendingTrade) {
+        await pendingTrade.update(openPatch);
+        tradeId = pendingTrade.id;
+      } else {
+        const trade = await Trade.create({
+          userId: strategy.userId,
+          strategyId: strategy.id,
+          broker: config.broker,
+          symbol: config.symbol,
+          side,
+          quantity: config.quantity ?? null,
+          openedAt: new Date(),
+          ...openPatch,
+        });
+        tradeId = trade.id;
+      }
     } catch (err: any) {
       workerLogger.error(`[OrderExecutor] No se pudo persistir trade abierto: ${err.message}`);
     }

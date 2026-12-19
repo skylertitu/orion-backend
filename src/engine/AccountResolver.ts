@@ -42,8 +42,12 @@ export class AccountResolver {
     if (brokerAccountId) {
       const account = await BrokerAccount.findOne({ where: { id: brokerAccountId, userId } });
       if (!account) throw new Error('Cuenta de broker no encontrada para este usuario');
-      if (requireActive && account.status === 'disabled') {
-        throw new Error('La cuenta de broker está deshabilitada');
+      if (requireActive && (account.status === 'disabled' || account.status === 'error')) {
+        throw new Error(
+          account.status === 'disabled'
+            ? 'La cuenta de broker está deshabilitada'
+            : `La cuenta de broker tiene un error pendiente: ${account.lastError || 'verifica tu conexión en Conexiones'}`
+        );
       }
       if (brokerId && account.brokerId !== brokerId) {
         throw new Error(`La cuenta no pertenece al broker ${brokerId}`);
@@ -57,7 +61,7 @@ export class AccountResolver {
       where: {
         userId,
         brokerId,
-        ...(requireActive ? { status: { [Op.ne]: 'disabled' } } : {}),
+        ...(requireActive ? { status: { [Op.notIn]: ['disabled', 'error'] } } : {}),
       },
       order: [
         ['isPrimary', 'DESC'],
@@ -109,6 +113,11 @@ export class AccountResolver {
         return new MT5Adapter({
           userId: resolved.userId,
           accountId: resolved.accountId,
+          expectedLogin: resolved.externalRef || undefined,
+          expectedServer:
+            typeof resolved.meta?.server === 'string' && resolved.meta.server.trim()
+              ? resolved.meta.server.trim()
+              : undefined,
         });
       default:
         throw new Error(`Adaptador no implementado para ${resolved.brokerId}`);

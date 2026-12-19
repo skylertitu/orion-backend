@@ -4,10 +4,18 @@ import fs from 'fs';
 import { ApiResponse } from '../types';
 import { metatraderService } from '../integrations/metatrader/mt.service';
 import { mt5NativeService } from '../integrations/metatrader/mt5Native.service';
+import { BrokerAccount } from '../models';
 
-export const getMt5BridgeStatus = async (_req: Request, res: Response) => {
+export const getMt5BridgeStatus = async (req: Request, res: Response) => {
   const response: ApiResponse = { success: true };
   try {
+    const authUser = (req as Request & { user?: { id: number; role?: string } }).user;
+    if (!authUser?.id) {
+      response.success = false;
+      response.error = 'No autenticado';
+      return res.status(401).json(response);
+    }
+
     const enabled = process.env.MT_ENABLED === 'true';
     if (!enabled) {
       response.data = {
@@ -29,19 +37,37 @@ export const getMt5BridgeStatus = async (_req: Request, res: Response) => {
     if (nativeStatus.connected && nativeStatus.account) {
       const acc = nativeStatus.account;
       const algoOn = nativeStatus.terminal?.trade_allowed !== false;
+      const isStaff = authUser.role === 'admin' || authUser.role === 'superadmin';
+      const ownsMatchingAccount = isStaff
+        ? true
+        : Boolean(
+            await BrokerAccount.findOne({
+              where: {
+                userId: authUser.id,
+                brokerId: 'mt5',
+                externalRef: String(acc.login),
+              },
+              attributes: ['id'],
+            }).catch(() => null)
+          );
+
       response.data = {
         enabled: true,
         connected: true,
         mode: 'native',
         sidecarRunning: true,
         tradeAllowed: algoOn,
-        account: acc,
+        ...(ownsMatchingAccount ? { account: acc } : {}),
         pushPort: parseInt(process.env.MT_ZMQ_PUSH_PORT || '5555', 10),
         pullPort: parseInt(process.env.MT_ZMQ_PULL_PORT || '5556', 10),
         host: '127.0.0.1',
-        message: algoOn
-          ? `MetaTrader 5 conectado nativamente (#${acc.login} · ${acc.server} · Balance ${acc.balance} ${acc.currency || 'USD'})`
-          : `MetaTrader 5 conectado (#${acc.login}), pero 'Algo Trading' está apagado en tu terminal MT5.`,
+        message: ownsMatchingAccount
+          ? algoOn
+            ? `MetaTrader 5 conectado nativamente (#${acc.login} · ${acc.server} · Balance ${acc.balance} ${acc.currency || 'USD'})`
+            : `MetaTrader 5 conectado (#${acc.login}), pero 'Algo Trading' está apagado en tu terminal MT5.`
+          : algoOn
+            ? 'Terminal MetaTrader 5 detectada en este equipo. Vincula tu cuenta desde Conexiones.'
+            : "Terminal MetaTrader 5 detectada, pero 'Algo Trading' está apagado.",
       };
       return res.json(response);
     }

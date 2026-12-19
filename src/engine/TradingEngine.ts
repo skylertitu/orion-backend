@@ -8,6 +8,15 @@ import { BrokerAccount, Trade } from '../models';
 import { engineLogger } from '../utils/logger';
 import { ExecutionMode, isPaperTradingForced } from './executionMode';
 import { signedPnlRatio } from './pnl';
+import { assertCanOpen } from '../services/risk.service';
+import { isAmbiguousNetworkError } from './ccxt/ccxtOps';
+
+function looksLikeAmbiguousErrorText(text?: string): boolean {
+  if (!text) return false;
+  return /ETIMEDOUT|ECONNRESET|ECONNABORTED|ENOTFOUND|RequestTimeout|NetworkError|timeout|respuesta ambigua|tiempo de espera/i.test(
+    text
+  );
+}
 
 class TradingEngine {
   private adapters = new Map<BrokerId, IBrokerAdapter>();
@@ -39,7 +48,7 @@ class TradingEngine {
         brokerAccountId: order.brokerAccountId,
         brokerId: order.broker,
         requireActive: true,
-        allowVirtualDemo: true,
+        allowVirtualDemo: isPaperTradingForced(),
       });
       const executionMode = isPaperTradingForced() ? 'demo' : resolved.executionMode;
       return {
@@ -224,9 +233,34 @@ class TradingEngine {
           limit: 50,
         });
         const match = recentTrades.find(
-          (t) => (t.raw as any)?.clientOrderId === order.clientOrderId || t.ticket === order.clientOrderId
+          (t) =>
+            t.id !== order.pendingTradeId &&
+            t.status !== 'failed' &&
+            ((t.raw as any)?.clientOrderId === order.clientOrderId || t.ticket === order.clientOrderId)
         );
         if (match) {
+          if (match.status === 'pending') {
+            engineLogger.warn(
+              `[Idempotency] Reenvío bloqueado: clientOrderId=${order.clientOrderId} sigue en estado pending/incierto (tradeId=${match.id})`
+            );
+            return {
+              success: false,
+              uncertain: true,
+              broker: order.broker,
+              ticket: match.ticket || match.id,
+              symbol: match.symbol,
+              side: match.side,
+              brokerAccountId: match.brokerAccountId ?? undefined,
+              error:
+                'Orden en curso o con respuesta incierta para este clientOrderId. Esperando reconciliación con el broker antes de reintentar.',
+              raw: {
+                ...(match.raw || {}),
+                blockedDuplicatePending: true,
+                originalTradeId: match.id,
+              },
+            };
+          }
+
           engineLogger.warn(
             `[Idempotency] Orden duplicada ignorada: clientOrderId=${order.clientOrderId} ya existe (tradeId=${match.id})`
           );
@@ -250,6 +284,39 @@ class TradingEngine {
       }
 
       const { adapter, brokerAccountId, executionMode } = await this.resolveAdapter(order);
+
+      // Guardia centralizada e ineludible del motor de riesgo para toda orden real de apertura
+      if (order.userId && !order.skipRiskCheck && executionMode === 'live') {
+        let notionalUsd = order.notionalUsd ?? 0;
+        if (notionalUsd <= 0) {
+          const unitSize = order.quantity ?? order.lot ?? 0;
+          if (unitSize > 0) {
+            const refPrice = await adapter.getPrice(order.symbol).catch(() => 0);
+            if (refPrice > 0) notionalUsd = unitSize * refPrice;
+          }
+        }
+        const riskCheck = await assertCanOpen({
+          notionalUsd,
+          symbol: order.symbol.toUpperCase(),
+          userId: order.userId,
+          brokerAccountId: brokerAccountId ?? order.brokerAccountId,
+        });
+        if (!riskCheck.ok) {
+          engineLogger.warn(
+            `[Risk] Bloqueo centralizado en TradingEngine.execute user=${order.userId} ${order.symbol}: ${riskCheck.reason}`
+          );
+          return {
+            success: false,
+            broker: order.broker,
+            symbol: order.symbol,
+            side: order.side,
+            brokerAccountId,
+            error: `Bloqueado por riesgo: ${riskCheck.reason}`,
+            raw: { blockedByRisk: true, reason: riskCheck.reason },
+          };
+        }
+      }
+
       let result =
         executionMode === 'demo'
           ? await this.paperFill(order, adapter, brokerAccountId)
@@ -263,6 +330,10 @@ class TradingEngine {
           side: order.side,
           error: 'El adaptador no retornó respuesta de ejecución',
         };
+      }
+
+      if (!result.success && (result.uncertain || looksLikeAmbiguousErrorText(result.error))) {
+        result.uncertain = true;
       }
 
       if (brokerAccountId) {
@@ -279,11 +350,13 @@ class TradingEngine {
       }
       return result;
     } catch (err: any) {
+      const uncertain = isAmbiguousNetworkError(err) || looksLikeAmbiguousErrorText(err?.message);
       engineLogger.error(
         `Envío fallido ${order.side} ${order.symbol} → ${order.broker}: ${err?.message || err}`
       );
       return {
         success: false,
+        uncertain,
         broker: order.broker,
         symbol: order.symbol,
         side: order.side,
@@ -432,7 +505,7 @@ class TradingEngine {
           brokerAccountId,
           brokerId,
           requireActive: true,
-          allowVirtualDemo: true,
+          allowVirtualDemo: isPaperTradingForced(),
         });
         if (resolved.executionMode === 'demo' || String(ticket).startsWith('SIMULATED-')) {
           return this.closePaperTrade(userId, ticket, adapter, brokerId, resolved.accountId);

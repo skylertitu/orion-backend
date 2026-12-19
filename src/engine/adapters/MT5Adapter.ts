@@ -12,6 +12,8 @@ import { commentForAccount, magicForAccount, parseOwnerFromComment } from '../mt
 export interface MT5AdapterOptions {
   userId?: number;
   accountId?: number;
+  expectedLogin?: string;
+  expectedServer?: string;
 }
 
 export class MT5Adapter implements IBrokerAdapter {
@@ -20,17 +22,37 @@ export class MT5Adapter implements IBrokerAdapter {
 
   private readonly userId?: number;
   private readonly accountId?: number;
+  private readonly expectedLogin?: string;
+  private readonly expectedServer?: string;
   private readonly magic?: number;
   private readonly commentTag: string;
 
   constructor(options: MT5AdapterOptions = {}) {
     this.userId = options.userId;
     this.accountId = options.accountId;
+    this.expectedLogin = options.expectedLogin ? String(options.expectedLogin).trim() : undefined;
+    this.expectedServer = options.expectedServer ? String(options.expectedServer).trim() : undefined;
     this.magic = options.accountId ? magicForAccount(options.accountId) : undefined;
     this.commentTag =
       options.userId && options.accountId
         ? commentForAccount(options.userId, options.accountId)
         : 'Orion';
+  }
+
+  private verifyNativeSessionIdentity(account?: { login?: number | string; server?: string }): string | null {
+    const activeLogin = account?.login != null ? String(account.login).trim() : null;
+    const activeServer = account?.server != null ? String(account.server).trim() : null;
+    if (this.expectedLogin && activeLogin && activeLogin !== this.expectedLogin) {
+      return `Aislamiento MT5: la terminal abierta pertenece a la cuenta #${activeLogin}, pero tu cuenta vinculada es #${this.expectedLogin}.`;
+    }
+    if (
+      this.expectedServer &&
+      activeServer &&
+      activeServer.toLowerCase() !== this.expectedServer.toLowerCase()
+    ) {
+      return `Aislamiento MT5: el servidor activo (${activeServer}) no coincide con tu cuenta vinculada (${this.expectedServer}).`;
+    }
+    return null;
   }
 
   async isConnected(): Promise<boolean> {
@@ -88,8 +110,21 @@ export class MT5Adapter implements IBrokerAdapter {
       const nativeStatus = await mt5NativeService.getStatus().catch(() => ({
         connected: false,
         sidecarRunning: false,
+        account: undefined as { login?: number | string; server?: string } | undefined,
       }));
       if (nativeStatus.connected) {
+        const identityErr = this.verifyNativeSessionIdentity(nativeStatus.account);
+        if (identityErr) {
+          return {
+            success: false,
+            broker: this.brokerId,
+            symbol,
+            side,
+            lot: lots,
+            error: identityErr,
+          };
+        }
+
         const nativeRes = await mt5NativeService.executeOrder({
           symbol,
           side,
@@ -154,6 +189,13 @@ export class MT5Adapter implements IBrokerAdapter {
     try {
       const isNative = await mt5NativeService.ping().catch(() => false);
       if (isNative) {
+        const nativeStatus = await mt5NativeService.getStatus().catch(() => ({
+          connected: false,
+          account: undefined as { login?: number | string; server?: string } | undefined,
+        }));
+        if (nativeStatus.connected && this.verifyNativeSessionIdentity(nativeStatus.account)) {
+          return [];
+        }
         const nativePositions = await mt5NativeService.getPositions(this.magic).catch(() => []);
         if (nativePositions.length > 0) {
           return nativePositions.map((p) => ({
@@ -225,6 +267,23 @@ export class MT5Adapter implements IBrokerAdapter {
     try {
       const isNative = await mt5NativeService.ping().catch(() => false);
       if (isNative) {
+        const nativeStatus = await mt5NativeService.getStatus().catch(() => ({
+          connected: false,
+          account: undefined as { login?: number | string; server?: string } | undefined,
+        }));
+        const identityErr = nativeStatus.connected
+          ? this.verifyNativeSessionIdentity(nativeStatus.account)
+          : null;
+        if (identityErr) {
+          return {
+            success: false,
+            broker: this.brokerId,
+            symbol: position.symbol,
+            side: 'sell',
+            ticket,
+            error: identityErr,
+          };
+        }
         const nativeClose = await mt5NativeService.closePosition(ticket).catch(() => ({ success: false }));
         if (nativeClose.success) {
           return {

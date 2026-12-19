@@ -11,6 +11,7 @@ import { StrategyState, WorkerStatus } from './StrategyState';
 import { positionReconciler, PositionReconciler } from './PositionReconciler';
 import { orderExecutor, OrderExecutor } from './OrderExecutor';
 import { StrategyRunner } from './StrategyRunner';
+import { tradingEngine } from './TradingEngine';
 
 function errorText(err: unknown): string {
   if (err instanceof Error) {
@@ -85,6 +86,7 @@ export class TradingWorker {
   private async bootstrap(): Promise<void> {
     try {
       await this.reconciler.restoreOpenTrades(this.states);
+      await this.reconciler.reconcileAllOpenTrades(tradingEngine, this.states);
     } catch (err: unknown) {
       workerLogger.error(`[24/7] Error restaurando trades abiertos al arranque: ${errorText(err)}`);
     }
@@ -226,6 +228,12 @@ export class TradingWorker {
           this.errors.push(`Strategy ${strategy.id}: ${text}`);
           if (this.errors.length > 100) this.errors = this.errors.slice(-50);
         }
+      }
+
+      // 5. Reconciliación periódica con brokers reales (cada 2 ciclos ~60s)
+      const reconcileEvery = Math.max(1, parseInt(process.env.WORKER_RECONCILE_CYCLES || '2', 10));
+      if (this.cycleCount % reconcileEvery === 0) {
+        await this.reconciler.reconcileAllOpenTrades(tradingEngine, this.states);
       }
 
       await this.reconciler.cleanupClosedStates(

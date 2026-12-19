@@ -1,6 +1,7 @@
 import { tradingEngine } from './TradingEngine';
 import { accountResolver } from './AccountResolver';
 import { Trade, BrokerAccount } from '../models';
+import * as riskService from '../services/risk.service';
 import { IBrokerAdapter } from './IBrokerAdapter';
 import { PositionReconciler } from './PositionReconciler';
 import { StrategyState } from './StrategyState';
@@ -90,6 +91,7 @@ describe('Order Lifecycle, Idempotency & Reconciliation Tests', () => {
 
   describe('2. Order Execution & Failed Orders', () => {
     it('handles broker rejection cleanly', async () => {
+      jest.spyOn(riskService, 'assertCanOpen').mockResolvedValueOnce({ ok: true });
       jest.spyOn(Trade, 'findAll').mockResolvedValue([] as any);
       jest.spyOn(BrokerAccount, 'findOne').mockResolvedValue({
         id: 1,

@@ -6,16 +6,32 @@ import { logger } from '../utils/logger';
 
 const BACKUP_DIR = path.resolve(__dirname, '../../backups');
 
-const TABLES_TO_BACKUP = [
+export const TABLES_TO_BACKUP = [
   'users',
-  'strategies',
-  'trades',
-  'signals',
   'broker_accounts',
+  'strategies',
+  'signals',
+  'trades',
+  'indicators',
+  'indicator_blocks',
+  'wallets',
+  'wallet_nonces',
+  'wallet_transfers',
+  'plan_requests',
   'risk_settings',
   'system_controls',
+  'integration_secrets',
   'SequelizeMeta',
-];
+] as const;
+
+const TABLE_PK_MAP: Record<string, string> = {
+  indicator_blocks: 'sourceHash',
+  SequelizeMeta: 'name',
+};
+
+export function primaryKeyForTable(table: string): string {
+  return TABLE_PK_MAP[table] || 'id';
+}
 
 export async function createDatabaseBackup(): Promise<string> {
   if (!fs.existsSync(BACKUP_DIR)) {
@@ -64,15 +80,16 @@ export async function restoreDatabaseBackup(filepath: string): Promise<void> {
     if (!Array.isArray(rows) || rows.length === 0) continue;
 
     logger.info(`[db:restore] Restaurando ${rows.length} registros en "${table}"...`);
+    const pkCol = primaryKeyForTable(table);
     for (const row of rows as Record<string, unknown>[]) {
       const keys = Object.keys(row);
       const values = Object.values(row);
       const cols = keys.map((k) => `"${k}"`).join(', ');
       const placeholders = keys.map((_, i) => `$${i + 1}`).join(', ');
-      const updateSet = keys.filter((k) => k !== 'id').map((k) => `"${k}" = EXCLUDED."${k}"`).join(', ');
+      const updateSet = keys.filter((k) => k !== pkCol).map((k) => `"${k}" = EXCLUDED."${k}"`).join(', ');
 
       const query = updateSet
-        ? `INSERT INTO "${table}" (${cols}) VALUES (${placeholders}) ON CONFLICT ("id") DO UPDATE SET ${updateSet}`
+        ? `INSERT INTO "${table}" (${cols}) VALUES (${placeholders}) ON CONFLICT ("${pkCol}") DO UPDATE SET ${updateSet}`
         : `INSERT INTO "${table}" (${cols}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`;
 
       try {
