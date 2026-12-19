@@ -49,12 +49,12 @@ export function calcRSI(closes: number[], period: number): number[] {
 export function calcMACD(closes: number[], fast: number, slow: number, signal: number) {
   const emaFast = calcEMA(closes, fast);
   const emaSlow = calcEMA(closes, slow);
-  const macdLine = emaFast.map((f, i) => f && emaSlow[i] ? f - emaSlow[i] : 0);
-  const validMacd = macdLine.filter((v) => v !== 0);
+  const startIdx = Math.max(fast, slow) - 1;
+  const macdLine = emaFast.map((f, i) => (i >= startIdx ? f - emaSlow[i] : 0));
+  const validMacd = macdLine.slice(startIdx);
   const signalEma = calcEMA(validMacd, signal);
-  let idx = 0;
-  const signalLine = macdLine.map((m) => m === 0 ? 0 : signalEma[idx++] ?? 0);
-  const histogram = macdLine.map((m, i) => m - signalLine[i]);
+  const signalLine = macdLine.map((_, i) => (i >= startIdx ? signalEma[i - startIdx] ?? 0 : 0));
+  const histogram = macdLine.map((m, i) => (i >= startIdx + signal - 1 ? m - signalLine[i] : 0));
   return { macd: macdLine, signal: signalLine, histogram };
 }
 
@@ -150,7 +150,7 @@ export class StrategyEngine {
       result.rsi = Math.round(rsi[rsi.length - 1] * 100) / 100;
     }
 
-    if (config.ema && closes.length >= config.ema.slow + 1) {
+    if (config.ema && closes.length >= Math.max(config.ema.fast, config.ema.slow) + 1) {
       const emaFast = calcEMA(closes, config.ema.fast);
       const emaSlow = calcEMA(closes, config.ema.slow);
       result.emaFast = emaFast[emaFast.length - 1];
@@ -162,12 +162,12 @@ export class StrategyEngine {
       result.sma = sma[sma.length - 1];
     }
 
-    if (config.macd && closes.length >= config.macd.slow + config.macd.signal + 1) {
+    if (config.macd && closes.length >= Math.max(config.macd.fast, config.macd.slow) + config.macd.signal) {
       const { macd, signal, histogram } = calcMACD(closes, config.macd.fast, config.macd.slow, config.macd.signal);
       result.macd = {
-        macd: Math.round(macd[macd.length - 1] * 10000) / 10000,
-        signal: Math.round(signal[signal.length - 1] * 10000) / 10000,
-        histogram: Math.round(histogram[histogram.length - 1] * 10000) / 10000,
+        macd: macd[macd.length - 1],
+        signal: signal[signal.length - 1],
+        histogram: histogram[histogram.length - 1],
       };
     }
 
@@ -186,14 +186,14 @@ export class StrategyEngine {
   }
 
   evaluate(strategyId: number, ctx: MarketContext, config: StrategyConfig, indicators: EvaluatedIndicators): StrategySignal {
-    if (config.timeFilter && !this.isWithinTimeFilter(config.timeFilter)) {
+    if (config.timeFilter && !this.isWithinTimeFilter(config.timeFilter, ctx.timestamp)) {
       return {
         strategyId,
         action: 'hold',
         confidence: 0,
         reason: 'Fuera del horario de la estrategia',
         indicators,
-        timestamp: Date.now(),
+        timestamp: ctx.timestamp,
         price: ctx.currentPrice,
       };
     }
@@ -288,8 +288,9 @@ export class StrategyEngine {
     if (val === null) return { met: false, reason: `${condition.indicator}: sin datos` };
 
     const target = typeof condition.value === 'string'
-      ? this.getIndicatorValue(condition.value, indicators, ctx) ?? 0
+      ? this.getIndicatorValue(condition.value, indicators, ctx)
       : condition.value;
+    if (target === null) return { met: false, reason: `${condition.value}: sin datos` };
 
     let met = false;
     switch (condition.operator) {
@@ -300,12 +301,18 @@ export class StrategyEngine {
       case 'between': met = val >= target && val <= (condition.value2 ?? Infinity); break;
       case 'cross_above': {
         const prev = this.getPrevIndicatorValue(condition.indicator, prevIndicators, prevPrice);
-        met = prev !== null && prev <= target && val > target;
+        const prevTarget = typeof condition.value === 'string'
+          ? this.getPrevIndicatorValue(condition.value, prevIndicators, prevPrice)
+          : condition.value;
+        met = prev !== null && prevTarget !== null && prev <= prevTarget && val > target;
         break;
       }
       case 'cross_below': {
         const prev = this.getPrevIndicatorValue(condition.indicator, prevIndicators, prevPrice);
-        met = prev !== null && prev >= target && val < target;
+        const prevTarget = typeof condition.value === 'string'
+          ? this.getPrevIndicatorValue(condition.value, prevIndicators, prevPrice)
+          : condition.value;
+        met = prev !== null && prevTarget !== null && prev >= prevTarget && val < target;
         break;
       }
     }
@@ -355,14 +362,16 @@ export class StrategyEngine {
     }
   }
 
-  private isWithinTimeFilter(filter: TimeFilter): boolean {
-    const now = new Date();
+  private isWithinTimeFilter(filter: TimeFilter, timestamp?: number): boolean {
+    const now = new Date(timestamp || Date.now());
     if (filter.activeDays?.length && !filter.activeDays.includes(now.getUTCDay())) {
       return false;
     }
     if (filter.activeHours?.length) {
       const hour = now.getUTCHours();
-      const inWindow = filter.activeHours.some((h) => hour >= h.start && hour < h.end);
+      const inWindow = filter.activeHours.some((h) =>
+        h.start <= h.end ? hour >= h.start && hour < h.end : hour >= h.start || hour < h.end
+      );
       if (!inWindow) return false;
     }
     return true;

@@ -82,10 +82,14 @@ export class MT5Adapter implements IBrokerAdapter {
       ? `${this.commentTag} ${order.comment}`.slice(0, 31)
       : this.commentTag;
 
-    // 1. Probar conector nativo si el sidecar está activo
-    const isNative = await mt5NativeService.ping().catch(() => false);
-    if (isNative) {
-      try {
+    // 1. Probar conector nativo si el sidecar está activo y conectado a MT5
+    const isNativeAlive = await mt5NativeService.ping().catch(() => false);
+    if (isNativeAlive) {
+      const nativeStatus = await mt5NativeService.getStatus().catch(() => ({
+        connected: false,
+        sidecarRunning: false,
+      }));
+      if (nativeStatus.connected) {
         const nativeRes = await mt5NativeService.executeOrder({
           symbol,
           side,
@@ -109,8 +113,15 @@ export class MT5Adapter implements IBrokerAdapter {
             raw: nativeRes,
           };
         }
-      } catch {
-        /* fallback */
+
+        return {
+          success: false,
+          broker: this.brokerId,
+          symbol,
+          side,
+          lot: lots,
+          error: nativeRes.error || 'MetaTrader 5 rechazó la orden',
+        };
       }
     }
 

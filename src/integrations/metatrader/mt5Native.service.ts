@@ -14,6 +14,7 @@ class MT5NativeService {
   private isStarting = false;
 
   async ensureSidecar(): Promise<boolean> {
+    if (process.env.NODE_ENV === 'test') return false;
     try {
       const alive = await this.ping();
       if (alive) return true;
@@ -35,8 +36,8 @@ class MT5NativeService {
       child.unref();
       this.sidecarProcess = child;
 
-      // Esperar hasta 4 segundos a que el sidecar abra el puerto HTTP
-      for (let i = 0; i < 8; i++) {
+      // Esperar hasta 6 segundos a que el sidecar abra el puerto HTTP
+      for (let i = 0; i < 12; i++) {
         await new Promise((r) => setTimeout(r, 500));
         if (await this.ping()) {
           logger.info('[MT5-Native] Sidecar nativo de MetaTrader 5 listo en 127.0.0.1:5558');
@@ -54,6 +55,7 @@ class MT5NativeService {
   }
 
   async ping(): Promise<boolean> {
+    if (process.env.NODE_ENV === 'test') return false;
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 1500);
@@ -87,6 +89,37 @@ class MT5NativeService {
       };
     } catch (err) {
       return { connected: false, sidecarRunning: false };
+    }
+  }
+
+  async attachLocalTerminal(): Promise<{
+    success: boolean;
+    account?: any;
+    error?: string;
+  }> {
+    const running = await this.ensureSidecar();
+    if (!running) {
+      return {
+        success: false,
+        error: 'No se pudo iniciar el conector nativo de MetaTrader 5 en este PC (verifica Python y el paquete MetaTrader5).',
+      };
+    }
+    try {
+      const res = await fetch(`${SIDECAR_URL}/attach`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const data = (await res.json()) as any;
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          error: data?.error || 'No se pudo enlazar con la aplicación de MetaTrader 5 abierta en tu PC.',
+        };
+      }
+      return { success: true, account: data?.data };
+    } catch (err: any) {
+      return { success: false, error: `Error de conexión con conector MT5 local: ${err.message}` };
     }
   }
 

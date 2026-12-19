@@ -9,6 +9,7 @@ import { workerLogger, tradeLogger } from '../utils/logger';
 import { assertCanOpen, recordBrokerResult } from '../services/risk.service';
 import { signedPnlRatio, signedPnlPct, spreadPnlRatio, spreadPnlPct } from './pnl';
 import { StrategyState } from './StrategyState';
+import { integrationRegistry } from '../integrations';
 
 export class OrderExecutor {
   roundQty(qty: number): number {
@@ -82,6 +83,18 @@ export class OrderExecutor {
       } catch (err: any) {
         workerLogger.warn(`[OrderExecutor] No se pudo persistir trade fallido: ${err.message}`);
       }
+      void integrationRegistry.dispatchEvent({
+        type: 'trade.failed',
+        userId: strategy.userId,
+        title: `Orden rechazada (${strategy.name})`,
+        message: result.error || 'Rechazada por el broker',
+        symbol: config.symbol,
+        side,
+        broker: config.broker,
+        price,
+        strategyId: strategy.id,
+        timestamp: Date.now(),
+      });
       return;
     }
 
@@ -138,6 +151,20 @@ export class OrderExecutor {
       symbol: config.symbol,
       price: result.executedPrice || price,
       ticket: result.ticket,
+    });
+
+    void integrationRegistry.dispatchEvent({
+      type: 'trade.opened',
+      userId: strategy.userId,
+      title: `Posición abierta (${strategy.name})`,
+      message: `${side.toUpperCase()} ${config.quantity} ${config.symbol} @ ${result.executedPrice || price}`,
+      symbol: config.symbol,
+      side,
+      broker: config.broker,
+      price: result.executedPrice || price,
+      quantity: config.quantity,
+      strategyId: strategy.id,
+      timestamp: Date.now(),
     });
   }
 
@@ -350,6 +377,20 @@ export class OrderExecutor {
       exit: currentPrice,
       side: state.side,
       ticket: state.ticket,
+    });
+
+    void integrationRegistry.dispatchEvent({
+      type: 'trade.closed',
+      userId: strategy.userId,
+      title: `Posición cerrada (${strategy.name})`,
+      message: `Motivo: ${reason} · Entrada ${state.entryPrice} → Salida ${currentPrice}`,
+      symbol: config.symbol,
+      side: state.side,
+      broker: config.broker,
+      price: currentPrice,
+      pnlPct: Number(pnl),
+      strategyId: strategy.id,
+      timestamp: Date.now(),
     });
   }
 

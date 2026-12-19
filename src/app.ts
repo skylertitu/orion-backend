@@ -11,6 +11,7 @@ import { runMigrations } from './db/migrator';
 import routes from './routes';
 import { swaggerSpec } from './config/swagger';
 import { metatraderService } from './integrations/metatrader/mt.service';
+import { registerDefaultIntegrations } from './integrations';
 import { tradingEngine } from './engine/TradingEngine';
 import { BinanceAdapter } from './engine/adapters/BinanceAdapter';
 import { BybitAdapter } from './engine/adapters/BybitAdapter';
@@ -64,7 +65,12 @@ app.use((req, res, next) => {
 // Stripe webhook needs raw body (before express.json)
 app.post('/api/billing/webhook', express.raw({ type: 'application/json' }), stripeWebhook);
 
-app.use(express.json({ limit: '400kb' }));
+app.use(express.json({
+  limit: '400kb',
+  verify: (req: any, _res, buf) => {
+    req.rawBody = buf.toString('utf8');
+  },
+}));
 app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (err instanceof SyntaxError && 'body' in err) {
     return res.status(400).json({ success: false, error: 'JSON inválido' });
@@ -109,6 +115,7 @@ const start = async () => {
     tradingEngine.register(new BinanceAdapter());
     tradingEngine.register(new MT5Adapter());
     tradingEngine.register(new BybitAdapter());
+    registerDefaultIntegrations();
 
     const server = app.listen(PORT, () => {
       logger.info(`Server running on port ${PORT}`);

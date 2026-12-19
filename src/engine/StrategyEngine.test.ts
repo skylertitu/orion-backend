@@ -133,5 +133,160 @@ describe('StrategyEngine and Technical Indicators', () => {
       expect(signal.action).toBe('enter_long');
       expect(signal.confidence).toBeGreaterThan(0);
     });
+
+    it('detects EMA cross_above using previous values of both indicators', () => {
+      // Downtrend followed by sharp rebound so emaFast crosses above emaSlow on the last bar
+      const base = [
+        ...Array.from({ length: 18 }, (_, i) => 120 - i * 1.2),
+        99, 100, 101, 102, 103, 104, 106, 118,
+      ];
+      // Find exact crossover bar to validate evaluate()
+      const config: StrategyConfig = {
+        type: 'indicator_combination',
+        broker: 'binance',
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        quantity: 0.01,
+        logic: 'AND',
+        indicators: { ema: { fast: 3, slow: 8 } },
+        entryConditions: [{ indicator: 'emaFast', operator: 'cross_above', value: 'emaSlow' }],
+        exitConditions: [{ indicator: 'emaFast', operator: 'cross_below', value: 'emaSlow' }],
+      };
+
+      let triggered = false;
+      for (let i = 10; i <= base.length; i++) {
+        const slice = base.slice(0, i);
+        const ctx: MarketContext = {
+          symbol: 'BTCUSDT',
+          interval: '15m',
+          klines: [],
+          closes: slice,
+          highs: slice,
+          lows: slice,
+          volumes: slice.map(() => 10),
+          currentPrice: slice[slice.length - 1],
+          timestamp: Date.now(),
+        };
+        const indicators = engine.computeIndicators(slice, config.indicators);
+        const signal = engine.evaluate(2, ctx, config, indicators);
+        if (signal.action === 'enter_long') {
+          triggered = true;
+          break;
+        }
+      }
+      expect(triggered).toBe(true);
+    });
+
+    it('detects MACD cross_above even on micro-priced assets (PEPE/SHIB)', () => {
+      const closes = [
+        ...Array.from({ length: 30 }, (_, i) => 0.00001 - i * 0.0000001),
+        ...Array.from({ length: 15 }, (_, i) => 0.000007 + i * 0.0000003),
+      ];
+      const config: StrategyConfig = {
+        type: 'indicator_combination',
+        broker: 'binance',
+        symbol: 'PEPEUSDT',
+        interval: '15m',
+        quantity: 1000000,
+        logic: 'AND',
+        indicators: { macd: { fast: 6, slow: 13, signal: 5 } },
+        entryConditions: [{ indicator: 'macd', operator: 'cross_above', value: 'macd_signal' }],
+        exitConditions: [],
+      };
+
+      let triggered = false;
+      for (let i = 20; i <= closes.length; i++) {
+        const slice = closes.slice(0, i);
+        const ctx: MarketContext = {
+          symbol: 'PEPEUSDT',
+          interval: '15m',
+          klines: [],
+          closes: slice,
+          highs: slice,
+          lows: slice,
+          volumes: slice.map(() => 1000),
+          currentPrice: slice[slice.length - 1],
+          timestamp: Date.now(),
+        };
+        const indicators = engine.computeIndicators(slice, config.indicators);
+        const signal = engine.evaluate(3, ctx, config, indicators);
+        if (signal.action === 'enter_long') {
+          triggered = true;
+          break;
+        }
+      }
+      expect(triggered).toBe(true);
+    });
+
+    it('evaluates Bollinger lower band breakout (price < bollinger_lower)', () => {
+      const closes = [...Array.from({ length: 24 }, () => 100), 82];
+      const ctx: MarketContext = {
+        symbol: 'ETHUSDT',
+        interval: '15m',
+        klines: [],
+        closes,
+        highs: closes,
+        lows: closes,
+        volumes: closes.map(() => 10),
+        currentPrice: 82,
+        timestamp: Date.now(),
+      };
+      const config: StrategyConfig = {
+        type: 'indicator_combination',
+        broker: 'binance',
+        symbol: 'ETHUSDT',
+        interval: '15m',
+        quantity: 0.1,
+        logic: 'AND',
+        indicators: { bollinger: { period: 20, stdDev: 2 } },
+        entryConditions: [{ indicator: 'price', operator: '<', value: 'bollinger_lower' }],
+        exitConditions: [{ indicator: 'price', operator: '>', value: 'bollinger_upper' }],
+      };
+
+      const indicators = engine.computeIndicators(closes, config.indicators);
+      const signal = engine.evaluate(4, ctx, config, indicators);
+      expect(signal.action).toBe('enter_long');
+    });
+
+    it('respects Horario UTC (timeFilter) based on candle timestamp', () => {
+      const closes = Array.from({ length: 30 }, (_, i) => 100 - i * 2);
+      const baseConfig: StrategyConfig = {
+        type: 'indicator_combination',
+        broker: 'binance',
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        quantity: 0.01,
+        logic: 'AND',
+        indicators: { rsi: { period: 14, overbought: 70, oversold: 30 } },
+        entryConditions: [{ indicator: 'rsi', operator: '<', value: 30 }],
+        exitConditions: [],
+        timeFilter: {
+          activeHours: [{ start: 8, end: 20 }],
+          activeDays: [1, 2, 3, 4, 5],
+          timezone: 'UTC',
+        },
+      };
+
+      const indicators = engine.computeIndicators(closes, baseConfig.indicators);
+      // Monday 2026-01-05 14:00 UTC -> inside window
+      const insideTs = Date.UTC(2026, 0, 5, 14, 0, 0);
+      // Monday 2026-01-05 03:00 UTC -> outside window
+      const outsideTs = Date.UTC(2026, 0, 5, 3, 0, 0);
+
+      const mkCtx = (timestamp: number): MarketContext => ({
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        klines: [],
+        closes,
+        highs: closes,
+        lows: closes,
+        volumes: closes.map(() => 10),
+        currentPrice: closes[closes.length - 1],
+        timestamp,
+      });
+
+      expect(engine.evaluate(5, mkCtx(insideTs), baseConfig, indicators).action).toBe('enter_long');
+      expect(engine.evaluate(5, mkCtx(outsideTs), baseConfig, indicators).action).toBe('hold');
+    });
   });
 });

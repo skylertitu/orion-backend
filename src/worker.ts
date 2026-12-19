@@ -7,6 +7,7 @@ import { BinanceAdapter } from './engine/adapters/BinanceAdapter';
 import { MT5Adapter } from './engine/adapters/MT5Adapter';
 import { BybitAdapter } from './engine/adapters/BybitAdapter';
 import { metatraderService } from './integrations/metatrader/mt.service';
+import { registerDefaultIntegrations } from './integrations';
 import { isModuleEnabled } from './services/systemControl.service';
 import { isPausedByRiskSync } from './services/risk.service';
 import { runMigrations } from './db/migrator';
@@ -24,10 +25,11 @@ async function bootstrapWorker() {
     // Asegurar migraciones al arrancar
     await runMigrations();
 
-    // Registrar adaptadores de broker
+    // Registrar adaptadores de broker e integraciones externas
     tradingEngine.register(new BinanceAdapter());
     tradingEngine.register(new MT5Adapter());
     tradingEngine.register(new BybitAdapter());
+    registerDefaultIntegrations();
 
     if (process.env.MT_ENABLED === 'true') {
       void metatraderService.connect();

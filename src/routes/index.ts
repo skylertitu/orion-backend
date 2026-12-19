@@ -19,9 +19,11 @@ import jupiterRoutes from './jupiter.routes';
 import researchRoutes from './research.routes';
 import billingRoutes from './billing.routes';
 import webhookRoutes from './webhook.routes';
+import integrationRoutes from './integration.routes';
 import { getSystemOverview } from '../controllers/system.controller';
 import { ccxtStatus } from '../engine/ccxt/ccxtConfig';
 import { tradingEngine } from '../engine/TradingEngine';
+import { integrationRegistry } from '../integrations';
 
 const router = Router();
 
@@ -67,6 +69,7 @@ router.get('/health', async (_req, res) => {
       tradingEngine: {
         registeredBrokers: tradingEngine.getRegisteredBrokers(),
       },
+      integrations: integrationRegistry.getHealthSummary(),
     },
   });
 });
@@ -87,6 +90,7 @@ router.use('/jupiter', jupiterRoutes);
 router.use('/research', researchRoutes);
 router.use('/billing', billingRoutes);
 router.use('/webhook', webhookRoutes);
+router.use('/integrations', integrationRoutes);
 router.get('/system/status', getSystemOverview);
 
 export default router;

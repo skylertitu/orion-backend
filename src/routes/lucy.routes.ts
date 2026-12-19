@@ -1,6 +1,14 @@
 import { Router } from 'express';
-import { analyze, getSignals, health } from '../controllers/lucy.controller';
+import {
+  analyze,
+  getDirectives,
+  getSignals,
+  health,
+  resetDirectives,
+  updateDirectives,
+} from '../controllers/lucy.controller';
 import { authMiddleware } from '../middlewares/auth.middleware';
+import { adminMiddleware } from '../middlewares/admin.middleware';
 import { requireModule } from '../middlewares/module.middleware';
 import { requireAnyCapability, requireCapability } from '../middlewares/plan.middleware';
 
@@ -15,6 +23,9 @@ router.post(
   analyze
 );
 router.get('/signals/:symbol', authMiddleware, requireModule('lucy'), requireCapability('lucy_signals'), getSignals);
+router.get('/directives', authMiddleware, getDirectives);
+router.put('/directives', authMiddleware, adminMiddleware, updateDirectives);
+router.post('/directives/reset', authMiddleware, adminMiddleware, resetDirectives);
 router.get('/health', health);
 
 export default router;

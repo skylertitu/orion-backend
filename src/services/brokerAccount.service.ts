@@ -221,42 +221,56 @@ export class BrokerAccountService {
         brokerAccountId: accountId,
       });
 
-      // Conexión nativa de MetaTrader 5 con Login, Password y Server
-      if (account.brokerId === 'mt5' && mode === 'live') {
+      // Conexión nativa de MetaTrader 5 en PC:
+      // - Sin contraseña (recomendado): enlaza directamente a la app MetaTrader 5 abierta en tu PC.
+      // - Con Login + Contraseña + Servidor: autentica en la terminal MT5 local.
+      if (account.brokerId === 'mt5' && mode === 'live' && process.env.NODE_ENV !== 'test') {
         const login = account.externalRef || '';
         const password = resolved.credentials.apiSecret || resolved.credentials.passphrase || resolved.credentials.apiKey || '';
         const server = (account.meta as any)?.server || '';
+        const { mt5NativeService } = await import('../integrations/metatrader/mt5Native.service');
 
-        if (login && password && server) {
-          const { mt5NativeService } = await import('../integrations/metatrader/mt5Native.service');
-          const nativeRes = await mt5NativeService.connectAccount(login, password, server);
-          if (nativeRes.success && nativeRes.account) {
-            const acc = nativeRes.account;
-            await account.update({
-              meta: {
-                ...(account.meta || {}),
-                balance: acc.balance,
-                equity: acc.equity,
-                currency: acc.currency,
-                leverage: acc.leverage,
-                server: acc.server,
-                company: acc.company,
-              },
-            });
-            return this.applyConnectionResult(
-              account,
-              true,
-              'connected',
-              `Conectado nativamente a MetaTrader 5: Cuenta #${acc.login} (${acc.server}) · Balance: ${acc.balance} ${acc.currency || 'USD'}`
-            );
-          } else {
-            return this.applyConnectionResult(
-              account,
-              false,
-              'failed',
-              nativeRes.error || 'Credenciales de MetaTrader 5 no válidas en tu terminal.'
-            );
-          }
+        const nativeRes =
+          login && password && server
+            ? await mt5NativeService.connectAccount(login, password, server)
+            : await mt5NativeService.attachLocalTerminal();
+
+        if (nativeRes.success && nativeRes.account) {
+          const acc = nativeRes.account;
+          const algoOn = acc.trade_allowed !== false;
+          await account.update({
+            externalRef: acc.login ? String(acc.login) : account.externalRef,
+            meta: {
+              ...(account.meta || {}),
+              connectionMode: login && password && server ? 'native_credentials' : 'local_terminal',
+              balance: acc.balance,
+              equity: acc.equity,
+              currency: acc.currency,
+              leverage: acc.leverage,
+              server: acc.server,
+              company: acc.company,
+              tradeAllowed: algoOn,
+            },
+          });
+          return this.applyConnectionResult(
+            account,
+            true,
+            'connected',
+            algoOn
+              ? `Conectado directo a tu app MetaTrader 5: Cuenta #${acc.login} (${acc.server}) · Balance: ${acc.balance} ${acc.currency || 'USD'}`
+              : `Conectado a MetaTrader 5 (#${acc.login} · ${acc.server}), pero activa 'Algo Trading' en tu app MT5 para ejecutar órdenes.`
+          );
+        }
+
+        // Si falló el enlace nativo, probar ZeroMQ solo si el EA está respondiendo
+        const zmqAlive = await adapter.isConnected().catch(() => false);
+        if (!zmqAlive) {
+          return this.applyConnectionResult(
+            account,
+            false,
+            'failed',
+            nativeRes.error || 'No se pudo enlazar con la aplicación de MetaTrader 5 en tu PC.'
+          );
         }
       }
 
