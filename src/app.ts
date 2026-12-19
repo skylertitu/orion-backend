@@ -2,14 +2,12 @@ import './config/loadEnv';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import swaggerUi from 'swagger-ui-express';
 import sequelize from './config/database';
 import { cleanupOrphanTables } from './config/cleanupDatabase';
 import { initFirebaseAdmin } from './config/firebase';
 import './models';
 import { runMigrations } from './db/migrator';
 import routes from './routes';
-import { swaggerSpec } from './config/swagger';
 import { metatraderService } from './integrations/metatrader/mt.service';
 import { registerDefaultIntegrations } from './integrations';
 import { tradingEngine } from './engine/TradingEngine';
@@ -78,12 +76,20 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
   return next(err);
 });
 if (process.env.NODE_ENV !== 'production') {
-  app.use(
-    '/api/docs',
-    swaggerUi.serve,
-    swaggerUi.setup(swaggerSpec, { swaggerOptions: { persistAuthorization: true } }),
-  );
-  app.get('/api/docs.json', (_req, res) => res.json(swaggerSpec));
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const swaggerUi = require('swagger-ui-express');
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { swaggerSpec } = require('./config/swagger');
+    app.use(
+      '/api/docs',
+      swaggerUi.serve,
+      swaggerUi.setup(swaggerSpec, { swaggerOptions: { persistAuthorization: true } }),
+    );
+    app.get('/api/docs.json', (_req, res) => res.json(swaggerSpec));
+  } catch (err: any) {
+    logger.warn(`[Swagger] Omitido (dependencia dev no instalada): ${err?.message || err}`);
+  }
 }
 
 // Rutas API v1 (nuevo contrato)

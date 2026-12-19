@@ -4,13 +4,16 @@ Se conecta directamente a la terminal MT5 de Windows usando la librería oficial
 Permite autenticación directa con Login, Contraseña y Servidor (sin EAs en gráficos).
 """
 
+import os
 import sys
 import json
+import hmac
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import MetaTrader5 as mt5
 
-PORT = 5558
+PORT = int(os.environ.get("ORION_MT5_SIDECAR_PORT", "5558"))
+SIDECAR_TOKEN = os.environ.get("ORION_MT5_SIDECAR_TOKEN", "").strip()
 
 class MT5Manager:
     _instance = None
@@ -306,20 +309,32 @@ class MT5Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, data: dict):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
 
+    def _authorize(self) -> bool:
+        # VAL-03: Bloquear cualquier petición proveniente de un navegador web (anti-CSRF/DNS rebinding)
+        if self.headers.get("Origin"):
+            self._send(403, {"success": False, "error": "Acceso directo desde navegador prohibido"})
+            return False
+        if not SIDECAR_TOKEN:
+            self._send(503, {"success": False, "error": "ORION_MT5_SIDECAR_TOKEN no configurado"})
+            return False
+        provided = (self.headers.get("X-Orion-Sidecar-Token") or "").strip()
+        if not provided or not hmac.compare_digest(provided, SIDECAR_TOKEN):
+            self._send(401, {"success": False, "error": "Token de sidecar inválido o ausente"})
+            return False
+        return True
+
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        # No se permite CORS desde navegadores
+        self._send(403, {"success": False, "error": "CORS deshabilitado en sidecar MT5"})
 
     def do_GET(self):
+        if not self._authorize():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -345,6 +360,8 @@ class MT5Handler(BaseHTTPRequestHandler):
             self._send(404, {"success": False, "error": "Ruta no encontrada"})
 
     def do_POST(self):
+        if not self._authorize():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         length = int(self.headers.get("Content-Length", 0))
@@ -403,6 +420,8 @@ class MT5Handler(BaseHTTPRequestHandler):
             self._send(404, {"success": False, "error": "Ruta no encontrada"})
 
     def do_DELETE(self):
+        if not self._authorize():
+            return
         parsed = urlparse(self.path)
         parts = parsed.path.strip("/").split("/")
         # /positions/:ticket

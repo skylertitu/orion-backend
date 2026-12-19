@@ -492,6 +492,51 @@ class TradingEngine {
     return this.getAdapter(brokerId).getPositions();
   }
 
+  /**
+   * Variante estricta para PositionReconciler:
+   * - NUNCA traga errores de red como [] (evita falsos cierres masivos en BD).
+   * - Indica si el mercado soporta reconciliación por ticket/posición abierta
+   *   (true en MT5 y Futuros/Linear; false en Spot donde las órdenes Market no aparecen en openOrders).
+   */
+  async getPositionsStrict(
+    brokerId: BrokerId,
+    userId: number,
+    brokerAccountId?: number
+  ): Promise<{ positions: BrokerPosition[]; supportsPositionTickets: boolean }> {
+    const { resolved, adapter } = await accountResolver.resolveAdapter({
+      userId,
+      brokerAccountId,
+      brokerId,
+      requireActive: true,
+      allowVirtualDemo: isPaperTradingForced(),
+    });
+
+    if (resolved.executionMode === 'demo') {
+      const positions = await this.listPaperPositions(userId, adapter, resolved.brokerId, resolved.accountId);
+      return { positions, supportsPositionTickets: true };
+    }
+
+    const supportsPositionTickets =
+      resolved.brokerId === 'mt5' || resolved.accountType === 'futures';
+
+    if (!supportsPositionTickets) {
+      return { positions: [], supportsPositionTickets: false };
+    }
+
+    const strictFn = (adapter as IBrokerAdapter & {
+      getPositionsStrict?: () => Promise<BrokerPosition[]>;
+    }).getPositionsStrict;
+
+    const positions = strictFn
+      ? await strictFn.call(adapter)
+      : await adapter.getPositions();
+
+    return {
+      positions: positions.map((p) => ({ ...p, brokerAccountId: resolved.accountId })),
+      supportsPositionTickets: true,
+    };
+  }
+
   async closePosition(
     brokerId: BrokerId,
     ticket: string | number,

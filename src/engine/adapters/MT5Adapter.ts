@@ -239,6 +239,69 @@ export class MT5Adapter implements IBrokerAdapter {
     }
   }
 
+  /**
+   * Variante estricta usada por PositionReconciler: lanza error si MT5 está desconectado
+   * o si la identidad login/server no coincide, en lugar de devolver [] silenciosamente.
+   */
+  async getPositionsStrict(): Promise<BrokerPosition[]> {
+    if (process.env.MT_ENABLED !== 'true') {
+      throw new Error('MetaTrader 5 deshabilitado en servidor');
+    }
+
+    const isNative = await mt5NativeService.ping().catch(() => false);
+    if (isNative) {
+      const nativeStatus = await mt5NativeService.getStatus();
+      if (!nativeStatus.connected) {
+        throw new Error('Terminal MetaTrader 5 desconectada del broker');
+      }
+      const identityErr = this.verifyNativeSessionIdentity(nativeStatus.account);
+      if (identityErr) {
+        throw new Error(identityErr);
+      }
+      const nativePositions = await mt5NativeService.getPositionsStrict(this.magic);
+      return nativePositions.map((p) => ({
+        broker: this.brokerId,
+        ticket: p.ticket,
+        symbol: p.symbol,
+        side: p.side,
+        lot: p.lot,
+        openPrice: p.openPrice,
+        currentPrice: p.currentPrice,
+        profit: p.profit,
+        sl: p.sl,
+        tp: p.tp,
+        comment: p.comment,
+        brokerAccountId: this.accountId,
+      }));
+    }
+
+    const zmqOk = await metatraderService.ping().catch(() => false);
+    if (!zmqOk) {
+      throw new Error('MetaTrader 5 no responde (ni sidecar nativo ni puente ZeroMQ)');
+    }
+    const result = await metatraderService.getPositions(this.magic);
+    if (result.status !== 'OK' || !result.positions) {
+      throw new Error(result.error || 'Error consultando posiciones MT5');
+    }
+    return result.positions
+      .filter((p) => this.ownsPosition(p.magic, p.comment))
+      .map((p) => ({
+        broker: this.brokerId,
+        ticket: p.ticket,
+        symbol: p.symbol,
+        side: p.type.toLowerCase() as 'buy' | 'sell',
+        lot: p.lots,
+        openPrice: p.openPrice,
+        currentPrice: p.currentPrice,
+        profit: p.profit,
+        sl: p.sl,
+        tp: p.tp,
+        openTime: p.openTime,
+        comment: p.comment,
+        brokerAccountId: this.accountId,
+      }));
+  }
+
   async closePosition(ticket: string | number): Promise<OrderResult> {
     if (!this.accountId || !this.magic) {
       return {

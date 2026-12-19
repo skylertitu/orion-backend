@@ -98,6 +98,17 @@ export async function restoreDatabaseBackup(filepath: string): Promise<void> {
         logger.warn(`[db:restore] Error insertando fila en "${table}": ${err.message}`);
       }
     }
+
+    // VAL-05: Sincronizar secuencia SERIAL tras restaurar IDs explícitos (evita colisión duplicate key)
+    if (pkCol === 'id' && !['risk_settings', 'system_controls', 'integration_secrets'].includes(table)) {
+      try {
+        await sequelize.query(
+          `SELECT setval(pg_get_serial_sequence('"${table}"', 'id'), COALESCE((SELECT MAX("id") FROM "${table}"), 1), true)`
+        );
+      } catch (seqErr: any) {
+        logger.warn(`[db:restore] No se pudo sincronizar secuencia en "${table}": ${seqErr.message}`);
+      }
+    }
   }
 
   logger.info('[db:restore] Restauración finalizada.');

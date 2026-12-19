@@ -4,6 +4,7 @@
 // Permite Login directo con Usuario, Contraseña y Servidor (sin EAs)
 // ============================================================
 import { spawn, ChildProcess } from 'child_process';
+import { randomBytes } from 'crypto';
 import path from 'path';
 import { logger } from '../../utils/logger';
 
@@ -12,6 +13,22 @@ const SIDECAR_URL = process.env.MT5_SIDECAR_URL || 'http://127.0.0.1:5558';
 class MT5NativeService {
   private sidecarProcess: ChildProcess | null = null;
   private isStarting = false;
+  private readonly sidecarToken: string;
+
+  constructor() {
+    this.sidecarToken = (process.env.ORION_MT5_SIDECAR_TOKEN || randomBytes(32).toString('hex')).trim();
+  }
+
+  getSidecarToken(): string {
+    return this.sidecarToken;
+  }
+
+  private authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      'X-Orion-Sidecar-Token': this.sidecarToken,
+      ...extra,
+    };
+  }
 
   async ensureSidecar(): Promise<boolean> {
     if (process.env.NODE_ENV === 'test') return false;
@@ -31,6 +48,10 @@ class MT5NativeService {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
+        env: {
+          ...process.env,
+          ORION_MT5_SIDECAR_TOKEN: this.sidecarToken,
+        },
       });
 
       child.unref();
@@ -59,7 +80,10 @@ class MT5NativeService {
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 1500);
-      const res = await fetch(`${SIDECAR_URL}/status`, { signal: controller.signal });
+      const res = await fetch(`${SIDECAR_URL}/status`, {
+        headers: this.authHeaders(),
+        signal: controller.signal,
+      });
       clearTimeout(timeout);
       return res.ok;
     } catch {
@@ -79,7 +103,7 @@ class MT5NativeService {
     }
 
     try {
-      const res = await fetch(`${SIDECAR_URL}/status`);
+      const res = await fetch(`${SIDECAR_URL}/status`, { headers: this.authHeaders() });
       const data = (await res.json()) as any;
       return {
         connected: Boolean(data?.data?.connected),
@@ -87,7 +111,7 @@ class MT5NativeService {
         account: data?.data?.account,
         sidecarRunning: true,
       };
-    } catch (err) {
+    } catch {
       return { connected: false, sidecarRunning: false };
     }
   }
@@ -107,7 +131,7 @@ class MT5NativeService {
     try {
       const res = await fetch(`${SIDECAR_URL}/attach`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
         body: '{}',
       });
       const data = (await res.json()) as any;
@@ -132,7 +156,7 @@ class MT5NativeService {
     try {
       const res = await fetch(`${SIDECAR_URL}/connect`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ login: Number(login), password, server }),
       });
       const data = (await res.json()) as any;
@@ -165,7 +189,7 @@ class MT5NativeService {
     try {
       const res = await fetch(`${SIDECAR_URL}/order`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(order),
       });
       const data = (await res.json()) as any;
@@ -187,7 +211,7 @@ class MT5NativeService {
     await this.ensureSidecar();
     try {
       const url = magic ? `${SIDECAR_URL}/positions?magic=${magic}` : `${SIDECAR_URL}/positions`;
-      const res = await fetch(url);
+      const res = await fetch(url, { headers: this.authHeaders() });
       const data = (await res.json()) as any;
       return Array.isArray(data?.data) ? data.data : [];
     } catch {
@@ -195,11 +219,28 @@ class MT5NativeService {
     }
   }
 
+  /**
+   * Variante estricta para reconciliación: lanza error si el sidecar no responde o devuelve HTTP != 2xx.
+   */
+  async getPositionsStrict(magic?: number): Promise<any[]> {
+    const url = magic ? `${SIDECAR_URL}/positions?magic=${magic}` : `${SIDECAR_URL}/positions`;
+    const res = await fetch(url, { headers: this.authHeaders() });
+    if (!res.ok) {
+      throw new Error(`Sidecar MT5 respondió HTTP ${res.status} al consultar posiciones`);
+    }
+    const data = (await res.json()) as any;
+    if (!data?.success || !Array.isArray(data?.data)) {
+      throw new Error(data?.error || 'Respuesta inválida de posiciones en sidecar MT5');
+    }
+    return data.data;
+  }
+
   async closePosition(ticket: number | string): Promise<{ success: boolean; error?: string }> {
     await this.ensureSidecar();
     try {
       const res = await fetch(`${SIDECAR_URL}/positions/${ticket}`, {
         method: 'DELETE',
+        headers: this.authHeaders(),
       });
       const data = (await res.json()) as any;
       return { success: Boolean(data?.success), error: data?.error };
@@ -211,7 +252,9 @@ class MT5NativeService {
   async getPrice(symbol: string): Promise<number> {
     await this.ensureSidecar();
     try {
-      const res = await fetch(`${SIDECAR_URL}/price?symbol=${encodeURIComponent(symbol)}`);
+      const res = await fetch(`${SIDECAR_URL}/price?symbol=${encodeURIComponent(symbol)}`, {
+        headers: this.authHeaders(),
+      });
       const data = (await res.json()) as any;
       return Number(data?.data?.price) || 0;
     } catch {

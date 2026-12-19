@@ -168,7 +168,61 @@ export async function ccxtMarketOrder(
 
   try {
     const created = await exchange.createOrder(symbol, 'market', side, qty, undefined, params);
-    return mapOrderResult(brokerId, created, side, qty);
+    const mapped = mapOrderResult(brokerId, created, side, qty);
+
+    // VAL-06: Intentar colocar órdenes protectoras SL/TP nativas en Binance/Bybit (best-effort sin romper la entrada)
+    const hasSl = order.sl != null && Number.isFinite(order.sl) && order.sl > 0;
+    const hasTp = order.tp != null && Number.isFinite(order.tp) && order.tp > 0;
+    if (hasSl || hasTp) {
+      const closeSide: 'buy' | 'sell' = side === 'buy' ? 'sell' : 'buy';
+      const isSwap = marketTypeOf(exchange) === 'swap';
+      const filledQty = mapped.quantity || qty;
+      const protectiveOrders: Record<string, { placed: boolean; ticket?: string; error?: string }> = {};
+
+      if (hasSl) {
+        try {
+          const slOrder = await exchange.createOrder(
+            symbol,
+            isSwap ? 'market' : 'limit',
+            closeSide,
+            filledQty,
+            isSwap ? undefined : order.sl,
+            {
+              stopPrice: order.sl,
+              stopLossPrice: order.sl,
+              ...(isSwap ? { reduceOnly: true } : {}),
+            }
+          );
+          protectiveOrders.sl = { placed: true, ticket: slOrder?.id ? String(slOrder.id) : undefined };
+        } catch (slErr: any) {
+          protectiveOrders.sl = { placed: false, error: slErr?.message || 'SL nativo no soportado' };
+        }
+      }
+
+      if (hasTp) {
+        try {
+          const tpOrder = await exchange.createOrder(
+            symbol,
+            isSwap ? 'market' : 'limit',
+            closeSide,
+            filledQty,
+            isSwap ? undefined : order.tp,
+            {
+              stopPrice: order.tp,
+              takeProfitPrice: order.tp,
+              ...(isSwap ? { reduceOnly: true } : {}),
+            }
+          );
+          protectiveOrders.tp = { placed: true, ticket: tpOrder?.id ? String(tpOrder.id) : undefined };
+        } catch (tpErr: any) {
+          protectiveOrders.tp = { placed: false, error: tpErr?.message || 'TP nativo no soportado' };
+        }
+      }
+
+      mapped.raw = { ...(mapped.raw || {}), protectiveOrders };
+    }
+
+    return mapped;
   } catch (err: any) {
     // Si la llamada falló por timeout/red ambiguo y tenemos clientOrderId, intentar recuperar
     // usando fetchOrders con filtro (fetchOrder(clientOrderId) no funciona en Binance/Bybit

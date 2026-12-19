@@ -13,7 +13,12 @@ function errorText(err: unknown): string {
 const STALE_PENDING_MS = 2 * 60 * 1000;
 
 export interface ReconcileBrokerFetcher {
-  getPositions: (broker: BrokerId, userId: number, brokerAccountId?: number) => Promise<BrokerPosition[]>;
+  getPositions?: (broker: BrokerId, userId: number, brokerAccountId?: number) => Promise<BrokerPosition[]>;
+  getPositionsStrict?: (
+    broker: BrokerId,
+    userId: number,
+    brokerAccountId?: number
+  ) => Promise<{ positions: BrokerPosition[]; supportsPositionTickets: boolean }>;
   getPrice?: (broker: BrokerId, symbol: string, userId?: number, brokerAccountId?: number) => Promise<number>;
 }
 
@@ -204,13 +209,26 @@ export class PositionReconciler {
         );
         if (!hasRealNonSimulated) continue;
 
-        let brokerPositions: BrokerPosition[];
+        let brokerPositions: BrokerPosition[] = [];
+        let supportsPositionTickets = true;
         try {
-          brokerPositions = await fetcher.getPositions(
-            group.broker,
-            group.userId,
-            group.brokerAccountId
-          );
+          if (fetcher.getPositionsStrict) {
+            const strict = await fetcher.getPositionsStrict(
+              group.broker,
+              group.userId,
+              group.brokerAccountId
+            );
+            brokerPositions = strict.positions;
+            supportsPositionTickets = strict.supportsPositionTickets;
+          } else if (fetcher.getPositions) {
+            brokerPositions = await fetcher.getPositions(
+              group.broker,
+              group.userId,
+              group.brokerAccountId
+            );
+          } else {
+            continue;
+          }
         } catch (err: unknown) {
           workerLogger.warn(
             `[Reconciler] Broker ${group.broker} no respondió para user=${group.userId}; se reintentará en el próximo ciclo (${errorText(err)})`
@@ -220,7 +238,16 @@ export class PositionReconciler {
 
         groupsChecked++;
 
-        // 1. Reconciliar trades abiertos
+        // En Spot (Binance/Bybit sin Futuros), las compras Market ejecutadas NO aparecen en openOrders.
+        // Nunca cerrar automáticamente trades abiertos Spot solo porque openOrders venga vacío.
+        if (!supportsPositionTickets) {
+          workerLogger.info(
+            `[Reconciler] ${group.broker} Spot (user=${group.userId}): se omiten cierres automáticos por ausencia en openOrders para proteger posiciones reales Spot.`
+          );
+          continue;
+        }
+
+        // 1. Reconciliar trades abiertos (solo brokers con posiciones por ticket: MT5 / Futuros)
         const hasOpen = group.trades.some((t) => t.status === 'open');
         if (hasOpen) {
           const res = await this.reconcileWithBroker(
@@ -247,15 +274,34 @@ export class PositionReconciler {
               p.side === pending.side
           );
           if (matchedPos) {
+            const recoveredEntry = matchedPos.openPrice || Number(pending.entryPrice) || 0;
             await pending.update({
               status: 'open',
               ticket: String(matchedPos.ticket),
-              entryPrice: matchedPos.openPrice || Number(pending.entryPrice) || 0,
+              entryPrice: recoveredEntry,
               raw: { ...(pending.raw || {}), recoveredFromPending: true },
             });
+            // VAL-04: Rehidratar estado en memoria para evitar apertura duplicada en el siguiente ciclo
+            if (states && pending.strategyId) {
+              states.set(pending.strategyId, {
+                strategyId: pending.strategyId,
+                inPosition: true,
+                side: pending.side,
+                entryPrice: recoveredEntry,
+                entryTime: new Date(pending.openedAt).getTime(),
+                ticket: String(matchedPos.ticket),
+                tradeId: pending.id,
+                quantity:
+                  pending.quantity != null
+                    ? Number(pending.quantity)
+                    : pending.lot != null
+                      ? Number(pending.lot)
+                      : undefined,
+              });
+            }
             pendingResolved++;
             workerLogger.info(
-              `[Reconciler] Trade pending #${pending.id} recuperado como abierto (ticket=${matchedPos.ticket}).`
+              `[Reconciler] Trade pending #${pending.id} recuperado como abierto (ticket=${matchedPos.ticket}) y rehidratado en memoria.`
             );
           } else {
             await pending.update({
