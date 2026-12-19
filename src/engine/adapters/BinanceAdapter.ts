@@ -8,6 +8,8 @@ import { binanceService } from '../../services/binance.service';
 import { BrokerEnvironment } from '../../types';
 import { isCcxtEnabled } from '../ccxt/ccxtConfig';
 import { createCcxtExchange } from '../ccxt/ccxtFactory';
+import { isPaperTradingForced } from '../executionMode';
+import { getOrionStage } from '../../config/environmentGuard';
 import {
   ccxtClosePosition,
   ccxtFetchPrice,
@@ -150,6 +152,18 @@ export class BinanceAdapter implements IBrokerAdapter {
     }
   }
 
+  private assertSafeStagingExecution(): string | null {
+    if (getOrionStage() === 'staging' || isPaperTradingForced()) {
+      if (this.environment !== 'testnet') {
+        return 'Bloqueo de seguridad staging/paper: prohibido operar en Binance Mainnet. Usa environment=testnet.';
+      }
+      if (process.env.ALLOW_TESTNET_EXECUTION !== 'true') {
+        return 'Bloqueo de seguridad staging/paper: Binance Testnet requiere autorización explícita (ALLOW_TESTNET_EXECUTION=true).';
+      }
+    }
+    return null;
+  }
+
   async closePosition(ticket: string | number): Promise<OrderResult> {
     if (String(ticket).startsWith('SIMULATED-')) {
       return {
@@ -159,6 +173,18 @@ export class BinanceAdapter implements IBrokerAdapter {
         symbol: '',
         side: 'sell',
         raw: { mode: 'paper_trading' },
+      };
+    }
+
+    const stagingBlock = this.assertSafeStagingExecution();
+    if (stagingBlock) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        ticket,
+        symbol: '',
+        side: 'sell',
+        error: stagingBlock,
       };
     }
 
@@ -255,6 +281,19 @@ export class BinanceAdapter implements IBrokerAdapter {
         symbol,
         side: side.toLowerCase() as 'buy' | 'sell',
         error: 'Sin credenciales Binance. Conecta una cuenta o activa PAPER_TRADING=true.',
+      };
+    }
+
+    // Defensa en profundidad: en staging o PAPER_TRADING=true jamás enviar órdenes reales a Binance Mainnet
+    // y exigir autorización explícita ALLOW_TESTNET_EXECUTION=true para Binance Testnet.
+    const stagingBlock = this.assertSafeStagingExecution();
+    if (stagingBlock) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        symbol,
+        side: side.toLowerCase() as 'buy' | 'sell',
+        error: stagingBlock,
       };
     }
 

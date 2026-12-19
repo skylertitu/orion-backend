@@ -1,0 +1,22 @@
+# Caddy Reverse Proxy con HTTPS automático (Let's Encrypt) para Orion 24/7
+# Reemplaza {$ORION_DOMAIN} y {$ORION_API_DOMAIN} en tu servidor antes de levantar el perfil proxy.
+
+{$ORION_DOMAIN:orion.example.com} {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "same-origin"
+    }
+    reverse_proxy web:3000
+}
+
+{$ORION_API_DOMAIN:api.orion.example.com} {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+    }
+    reverse_proxy api:3008
+}

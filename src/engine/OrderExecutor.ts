@@ -1,3 +1,4 @@
+import { Op } from 'sequelize';
 import Strategy from '../models/Strategy';
 import Signal from '../models/Signal';
 import Trade from '../models/Trade';
@@ -10,8 +11,19 @@ import { assertCanOpen, recordBrokerResult } from '../services/risk.service';
 import { signedPnlRatio, signedPnlPct, spreadPnlRatio, spreadPnlPct } from './pnl';
 import { StrategyState } from './StrategyState';
 import { integrationRegistry } from '../integrations';
+import { recordStabilityEvent } from '../services/stabilityLog.service';
 
 export class OrderExecutor {
+  private lockGuard: (() => boolean) | null = null;
+
+  setLockGuard(guard: (() => boolean) | null): void {
+    this.lockGuard = guard;
+  }
+
+  private isLockLost(): boolean {
+    return this.lockGuard !== null && !this.lockGuard();
+  }
+
   roundQty(qty: number): number {
     if (!Number.isFinite(qty) || qty <= 0) return 0;
     if (qty >= 1) return Math.round(qty * 1000) / 1000;
@@ -29,6 +41,26 @@ export class OrderExecutor {
   ): Promise<void> {
     const state = states.get(strategy.id);
     if (state?.inPosition) return;
+    if (this.isLockLost()) {
+      workerLogger.error(`[OrderExecutor] Apertura abortada (#${strategy.id} ${config.symbol}): advisory lock perdido.`);
+      errors.push(`LockLost: apertura abortada en ${config.symbol}`);
+      return;
+    }
+
+    // Guardia persistente en PostgreSQL: impedir nueva apertura si ya existe un trade pending/open sin reconciliar
+    const existingBlockingTrade = await Trade.findOne({
+      where: {
+        strategyId: strategy.id,
+        status: { [Op.in]: ['pending', 'open'] },
+      },
+    }).catch(() => null);
+    if (existingBlockingTrade) {
+      workerLogger.warn(
+        `[OrderExecutor] Apertura bloqueada (#${strategy.id} ${config.symbol}): existe trade #${existingBlockingTrade.id} en estado "${existingBlockingTrade.status}" pendiente de reconciliación.`
+      );
+      errors.push(`PendingGuard: trade #${existingBlockingTrade.id} (${existingBlockingTrade.status}) activo`);
+      return;
+    }
 
     const notional = (config.quantity || 0) * price;
     const allowed = await assertCanOpen({
@@ -106,8 +138,67 @@ export class OrderExecutor {
     order.notionalUsd = notional;
     order.skipRiskCheck = true;
 
+    if (this.isLockLost()) {
+      workerLogger.error(`[OrderExecutor] Envío al broker abortado (#${strategy.id} ${config.symbol}): advisory lock perdido antes de ejecutar.`);
+      if (pendingTrade) {
+        await pendingTrade
+          .update({
+            status: 'failed',
+            closedAt: new Date(),
+            closeReason: 'aborted_advisory_lock_lost',
+          })
+          .catch(() => {});
+      }
+      errors.push(`LockLost: envío abortado en ${config.symbol}`);
+      return;
+    }
+
     const result = await tradingEngine.execute(order);
     await recordBrokerResult(result.success, result.error);
+
+    // Si el Worker perdió el advisory lock MIENTRAS esperaba la respuesta del exchange:
+    // NO reenviar, NO asumir propiedad en memoria y NO sobrescribir un estado ya reconciliado por otro Worker.
+    if (this.isLockLost()) {
+      workerLogger.error(
+        `[OrderExecutor] Respuesta tardía recibida tras perder advisory lock (#${strategy.id} ${config.symbol}, success=${result.success}, ticket=${result.ticket ?? 'none'}). Se delega reconciliación al Worker líder.`
+      );
+      recordStabilityEvent({
+        type: 'order.uncertain',
+        ok: false,
+        message: `Respuesta tardía tras pérdida de advisory lock en #${strategy.id} ${config.symbol}`,
+        meta: {
+          strategyId: strategy.id,
+          clientOrderId,
+          pendingTradeId: pendingTrade?.id ?? null,
+          brokerSuccess: result.success,
+          lateTicket: result.ticket ?? null,
+        },
+      });
+      if (pendingTrade) {
+        await Trade.update(
+          {
+            raw: {
+              ...((pendingTrade.raw as Record<string, unknown>) || {}),
+              ...(result.raw || {}),
+              source: fromLucy ? 'lucy' : 'strategy',
+              clientOrderId,
+              sl: slPrice ?? null,
+              tp: tpPrice ?? null,
+              lateResponseAfterLockLoss: true,
+              uncertain: true,
+              lateBrokerSuccess: result.success,
+              lateTicket: result.ticket != null ? String(result.ticket) : null,
+              lateExecutedPrice: result.executedPrice ?? null,
+              lateError: result.error ?? null,
+            },
+          },
+          { where: { id: pendingTrade.id, status: 'pending' } }
+        ).catch(() => {});
+      }
+      errors.push(`LockLostLateResponse: #${strategy.id} ${config.symbol} delegado a reconciliación`);
+      return;
+    }
+
     if (!result.success) {
       workerLogger.error(`[OrderExecutor] Error abriendo orden: ${result.error}`);
       errors.push(`Open ${config.symbol}: ${result.error}`);
@@ -266,6 +357,11 @@ export class OrderExecutor {
     const state = states.get(strategy.id);
     if (state?.inPosition) return;
     if (!config.pairSymbol) return;
+    if (this.isLockLost()) {
+      workerLogger.error(`[OrderExecutor] Apertura spread abortada (#${strategy.id}): advisory lock perdido.`);
+      errors.push(`LockLost: apertura spread abortada en ${config.symbol}/${config.pairSymbol}`);
+      return;
+    }
 
     const qty1 = this.roundQty(config.quantity);
     const qty2 = this.roundQty((qty1 * signal.price1) / signal.price2);
@@ -435,6 +531,16 @@ export class OrderExecutor {
   ) {
     const clientOrderId =
       opts?.clientOrderId || `orion_st${strategy.id}_${symbol}_${side}_${Date.now()}`;
+    if (this.isLockLost()) {
+      workerLogger.error(`[OrderExecutor] Ejecución de pata abortada (#${strategy.id} ${symbol}): advisory lock perdido.`);
+      return {
+        success: false,
+        broker: config.broker as BrokerId,
+        symbol,
+        side,
+        error: 'Operación abortada: advisory lock de PostgreSQL perdido',
+      };
+    }
     const result = await tradingEngine.execute({
       broker: config.broker as BrokerId,
       symbol,

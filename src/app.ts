@@ -20,6 +20,13 @@ import { logger } from './utils/logger';
 import { ensureBootstrapAdmin } from './utils/roles';
 import { ensureSystemControls, isModuleEnabled } from './services/systemControl.service';
 import { ensureRiskSettings, isPausedByRiskSync } from './services/risk.service';
+import { monitoringService } from './services/monitoring.service';
+import { assertEnvironmentIsolation } from './config/environmentGuard';
+import {
+  tryAcquireAdvisoryLock,
+  releaseAdvisoryLock,
+  WORKER_ADVISORY_LOCK_KEY,
+} from './services/workerLock.service';
 import { setupMarketWs } from './routes/marketWs';
 import { stripeWebhook } from './controllers/billing.controller';
 import { globalApiLimiter } from './middlewares/rateLimiter';
@@ -101,11 +108,17 @@ app.use('/api', globalApiLimiter, routes);
 app.use('/api/worker', globalApiLimiter, workerRoutes);
 
 const workerCycleSeconds = parseInt(process.env.WORKER_CYCLE_SECONDS || '30', 10);
-const tradingWorker = new TradingWorker(workerCycleSeconds);
+const tradingWorker = new TradingWorker(workerCycleSeconds, {
+  enforceAdvisoryLock: process.env.WORKER_STANDALONE !== 'true',
+});
 setWorkerInstance(tradingWorker);
 
 const start = async () => {
   try {
+    const envStatus = assertEnvironmentIsolation();
+    logger.info(
+      `[EnvGuard] stage=${envStatus.stage} paperTrading=${envStatus.paperTrading} realTradingAllowed=${envStatus.realTradingAllowed}`
+    );
     await sequelize.authenticate();
     logger.info('Database connected successfully');
     if (process.env.CLEANUP_ORPHAN_TABLES === 'true') {
@@ -128,13 +141,21 @@ const start = async () => {
       setupMarketWs(server);
 
       if (process.env.WORKER_STANDALONE === 'true') {
-        logger.info('[TradingWorker] Modo autónomo activado (WORKER_STANDALONE=true). El worker corre en su propio proceso.');
+        logger.info('[TradingWorker] Modo autónomo activado (WORKER_STANDALONE=true). Activando watchdog cross-process desde orion-api.');
+        monitoringService.startExternalWorkerWatchdog(workerCycleSeconds * 1000);
       } else if (process.env.WORKER_ENABLED !== 'false') {
-        tradingWorker.start();
-        void isModuleEnabled('worker').then((flagOn) => {
-          if (!flagOn || isPausedByRiskSync()) {
-            logger.info('[TradingWorker] Puente 24/7 en vigilancia (módulo worker deshabilitado o pausado por riesgo; retomará automáticamente al reactivarse)');
+        void tryAcquireAdvisoryLock(WORKER_ADVISORY_LOCK_KEY).then((locked) => {
+          if (!locked) {
+            logger.warn('[TradingWorker] Ya existe otro worker líder en PostgreSQL; se omite arranque embebido para evitar duplicados.');
+            monitoringService.startExternalWorkerWatchdog(workerCycleSeconds * 1000);
+            return;
           }
+          tradingWorker.start();
+          void isModuleEnabled('worker').then((flagOn) => {
+            if (!flagOn || isPausedByRiskSync()) {
+              logger.info('[TradingWorker] Puente 24/7 en vigilancia (módulo worker deshabilitado o pausado por riesgo; retomará automáticamente al reactivarse)');
+            }
+          });
         });
       } else {
         logger.info('[TradingWorker] Deshabilitado por WORKER_ENABLED=false');
@@ -150,9 +171,11 @@ const start = async () => {
     const gracefulShutdown = (signal: string) => {
       logger.info(`[Server] Recibida señal ${signal}. Cerrando servicios ordenadamente...`);
       try {
+        monitoringService.stopWatchdog();
         if (tradingWorker) {
           tradingWorker.stop();
         }
+        void releaseAdvisoryLock(WORKER_ADVISORY_LOCK_KEY);
         if (process.env.MT_ENABLED === 'true') {
           metatraderService.disconnect();
         }

@@ -8,6 +8,8 @@ import { BrokerId, BrokerPosition, OrderResult, UnifiedOrder } from '../engine.t
 import { metatraderService } from '../../integrations/metatrader/mt.service';
 import { mt5NativeService } from '../../integrations/metatrader/mt5Native.service';
 import { commentForAccount, magicForAccount, parseOwnerFromComment } from '../mtIdentity';
+import { isPaperTradingForced } from '../executionMode';
+import { getOrionStage } from '../../config/environmentGuard';
 
 export interface MT5AdapterOptions {
   userId?: number;
@@ -51,6 +53,25 @@ export class MT5Adapter implements IBrokerAdapter {
       activeServer.toLowerCase() !== this.expectedServer.toLowerCase()
     ) {
       return `Aislamiento MT5: el servidor activo (${activeServer}) no coincide con tu cuenta vinculada (${this.expectedServer}).`;
+    }
+    return null;
+  }
+
+  private verifyStagingDemoMode(account?: {
+    server?: string;
+    trade_mode?: number | string;
+    tradeMode?: number | string;
+    trade_mode_code?: number;
+  }): string | null {
+    if (getOrionStage() !== 'staging' && !isPaperTradingForced()) return null;
+    const rawMode = account?.trade_mode ?? account?.tradeMode;
+    const modeCode = account?.trade_mode_code;
+    const isDemoByMode =
+      rawMode === 0 ||
+      (typeof rawMode === 'string' && rawMode.trim().toLowerCase() === 'demo');
+    const codeConflict = modeCode !== undefined && modeCode !== 0;
+    if (!isDemoByMode || codeConflict) {
+      return `Bloqueo de seguridad staging/paper: la cuenta MT5 activa (${account?.server || 'desconocida'}, trade_mode=${String(rawMode ?? 'desconocido')}) no es DEMO. Prohibido operar dinero real.`;
     }
     return null;
   }
@@ -125,6 +146,18 @@ export class MT5Adapter implements IBrokerAdapter {
           };
         }
 
+        const demoErr = this.verifyStagingDemoMode(nativeStatus.account);
+        if (demoErr) {
+          return {
+            success: false,
+            broker: this.brokerId,
+            symbol,
+            side,
+            lot: lots,
+            error: demoErr,
+          };
+        }
+
         const nativeRes = await mt5NativeService.executeOrder({
           symbol,
           side,
@@ -160,7 +193,19 @@ export class MT5Adapter implements IBrokerAdapter {
       }
     }
 
-    // 2. Fallback a ZeroMQ
+    // 2. Fallback a ZeroMQ (bloqueado en staging/paper porque ZeroMQ no puede verificar trade_mode=DEMO)
+    if (getOrionStage() === 'staging' || isPaperTradingForced()) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        symbol,
+        side,
+        lot: lots,
+        error:
+          'Bloqueo de seguridad staging/paper: el conector nativo MT5 no está activo y ZeroMQ está prohibido en staging por no verificar trade_mode=DEMO.',
+      };
+    }
+
     try {
       const result = side === 'buy'
         ? await metatraderService.buyMarket(symbol, lots, order.sl ?? 0, order.tp ?? 0, comment, this.magic)
@@ -347,6 +392,19 @@ export class MT5Adapter implements IBrokerAdapter {
             error: identityErr,
           };
         }
+        if (nativeStatus.connected) {
+          const demoErr = this.verifyStagingDemoMode(nativeStatus.account);
+          if (demoErr) {
+            return {
+              success: false,
+              broker: this.brokerId,
+              symbol: position.symbol,
+              side: 'sell',
+              ticket,
+              error: demoErr,
+            };
+          }
+        }
         const nativeClose = await mt5NativeService.closePosition(ticket).catch(() => ({ success: false }));
         if (nativeClose.success) {
           return {
@@ -358,6 +416,18 @@ export class MT5Adapter implements IBrokerAdapter {
             brokerAccountId: this.accountId,
           };
         }
+      }
+
+      if (getOrionStage() === 'staging' || isPaperTradingForced()) {
+        return {
+          success: false,
+          broker: this.brokerId,
+          symbol: position.symbol,
+          side: 'sell',
+          ticket,
+          error:
+            'Bloqueo de seguridad staging/paper: cierre vía ZeroMQ prohibido en staging por no verificar trade_mode=DEMO.',
+        };
       }
 
       const result = await metatraderService.closePosition(Number(ticket), this.magic);

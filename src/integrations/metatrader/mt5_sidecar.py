@@ -15,6 +15,20 @@ import MetaTrader5 as mt5
 PORT = int(os.environ.get("ORION_MT5_SIDECAR_PORT", "5558"))
 SIDECAR_TOKEN = os.environ.get("ORION_MT5_SIDECAR_TOKEN", "").strip()
 
+
+def _trade_mode_label(mode_code) -> str:
+    if mode_code == mt5.ACCOUNT_TRADE_MODE_DEMO:
+        return "demo"
+    if mode_code == mt5.ACCOUNT_TRADE_MODE_CONTEST:
+        return "contest"
+    return "real"
+
+
+def _is_staging_or_paper() -> bool:
+    stage = os.environ.get("ORION_ENV", "").strip().lower()
+    paper = os.environ.get("PAPER_TRADING", "").strip().lower() == "true"
+    return stage == "staging" or paper
+
 class MT5Manager:
     _instance = None
 
@@ -69,7 +83,8 @@ class MT5Manager:
             "leverage": acc.leverage,
             "name": acc.name,
             "company": acc.company,
-            "trade_mode": "demo" if acc.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO else "real",
+            "trade_mode": _trade_mode_label(acc.trade_mode),
+            "trade_mode_code": int(acc.trade_mode),
             "trade_allowed": bool(term.trade_allowed) if term else False,
             "terminal_connected": bool(term.connected) if term else False,
             "terminal_path": term.path if term else "",
@@ -112,7 +127,8 @@ class MT5Manager:
                 "leverage": info.leverage,
                 "name": info.name,
                 "company": info.company,
-                "trade_mode": "demo" if info.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO else "real"
+                "trade_mode": _trade_mode_label(info.trade_mode),
+                "trade_mode_code": int(info.trade_mode),
             }
 
         return True, acc_data
@@ -138,7 +154,8 @@ class MT5Manager:
                 "balance": acc.balance,
                 "equity": acc.equity,
                 "currency": acc.currency,
-                "trade_mode": "demo" if acc.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO else "real"
+                "trade_mode": _trade_mode_label(acc.trade_mode),
+                "trade_mode_code": int(acc.trade_mode),
             } if acc else None
         }
 
@@ -184,6 +201,12 @@ class MT5Manager:
             term = mt5.terminal_info()
         if term and not term.trade_allowed:
             return False, "Trading algorítmico desactivado en MetaTrader 5. Activa el botón 'Algo Trading' en la barra superior de MT5."
+
+        if _is_staging_or_paper():
+            acc = mt5.account_info()
+            if acc is None or acc.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                mode_lbl = _trade_mode_label(acc.trade_mode) if acc is not None else "unknown"
+                return False, f"Bloqueo de seguridad staging/paper en sidecar MT5: trade_mode={mode_lbl} no es DEMO."
 
         symbol = self.resolve_symbol(symbol)
         side = side.lower()
@@ -262,6 +285,12 @@ class MT5Manager:
         return res
 
     def close_position(self, ticket: int):
+        if _is_staging_or_paper():
+            acc = mt5.account_info()
+            if acc is None or acc.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                mode_lbl = _trade_mode_label(acc.trade_mode) if acc is not None else "unknown"
+                return False, f"Bloqueo de seguridad staging/paper en sidecar MT5 (cierre): trade_mode={mode_lbl} no es DEMO."
+
         positions = mt5.positions_get(ticket=ticket)
         if not positions:
             return False, f"Posición #{ticket} no encontrada en MT5"

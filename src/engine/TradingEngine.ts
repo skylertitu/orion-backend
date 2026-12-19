@@ -40,6 +40,7 @@ class TradingEngine {
     adapter: IBrokerAdapter;
     brokerAccountId?: number;
     executionMode: ExecutionMode;
+    brokerEnvironment?: string;
     userId?: number;
   }> {
     if (order.userId) {
@@ -55,6 +56,7 @@ class TradingEngine {
         adapter,
         brokerAccountId: resolved.accountId || undefined,
         executionMode,
+        brokerEnvironment: resolved.environment,
         userId: resolved.userId,
       };
     }
@@ -283,10 +285,15 @@ class TradingEngine {
         }
       }
 
-      const { adapter, brokerAccountId, executionMode } = await this.resolveAdapter(order);
+      const { adapter, brokerAccountId, executionMode, brokerEnvironment } = await this.resolveAdapter(order);
+      const executeOnTestnetExchange =
+        executionMode === 'demo' &&
+        process.env.ALLOW_TESTNET_EXECUTION === 'true' &&
+        brokerEnvironment === 'testnet' &&
+        Boolean(brokerAccountId);
 
-      // Guardia centralizada e ineludible del motor de riesgo para toda orden real de apertura
-      if (order.userId && !order.skipRiskCheck && executionMode === 'live') {
+      // Guardia centralizada e ineludible del motor de riesgo para toda orden real o de testnet real
+      if (order.userId && !order.skipRiskCheck && (executionMode === 'live' || executeOnTestnetExchange)) {
         let notionalUsd = order.notionalUsd ?? 0;
         if (notionalUsd <= 0) {
           const unitSize = order.quantity ?? order.lot ?? 0;
@@ -318,7 +325,7 @@ class TradingEngine {
       }
 
       let result =
-        executionMode === 'demo'
+        executionMode === 'demo' && !executeOnTestnetExchange
           ? await this.paperFill(order, adapter, brokerAccountId)
           : await adapter.executeOrder(order);
 

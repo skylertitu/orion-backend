@@ -12,6 +12,14 @@ import { positionReconciler, PositionReconciler } from './PositionReconciler';
 import { orderExecutor, OrderExecutor } from './OrderExecutor';
 import { StrategyRunner } from './StrategyRunner';
 import { tradingEngine } from './TradingEngine';
+import { monitoringService } from '../services/monitoring.service';
+import {
+  writeWorkerHeartbeat,
+  ensureWorkerLock,
+  isWorkerLockHeld,
+  onWorkerLockLost,
+} from '../services/workerLock.service';
+import { recordStabilityEvent } from '../services/stabilityLog.service';
 
 function errorText(err: unknown): string {
   if (err instanceof Error) {
@@ -46,12 +54,18 @@ export class TradingWorker {
   private reconciler: PositionReconciler;
   private executor: OrderExecutor;
   private runner: StrategyRunner;
+  private readonly enforceAdvisoryLock: boolean;
+  private unsubscribeLockLost: (() => void) | null = null;
 
-  constructor(cycleSeconds = 30) {
+  constructor(cycleSeconds = 30, options?: { enforceAdvisoryLock?: boolean }) {
     this.cycleMs = Math.max(5000, cycleSeconds * 1000);
     this.reconciler = positionReconciler;
-    this.executor = orderExecutor;
+    this.executor = options?.enforceAdvisoryLock ? new OrderExecutor() : orderExecutor;
+    if (options?.enforceAdvisoryLock) {
+      this.executor.setLockGuard(() => isWorkerLockHeld());
+    }
     this.runner = new StrategyRunner(this.executor);
+    this.enforceAdvisoryLock = options?.enforceAdvisoryLock ?? false;
   }
 
   start(): void {
@@ -77,16 +91,31 @@ export class TradingWorker {
       });
     }
 
+    if (this.enforceAdvisoryLock && !this.unsubscribeLockLost) {
+      this.unsubscribeLockLost = onWorkerLockLost((_lockKey, reason) => {
+        void monitoringService.emitOpsAlert({
+          severity: 'critical',
+          code: 'WORKER_LOCK_LOST',
+          title: 'Advisory lock de PostgreSQL perdido',
+          message: `El Worker perdió el lock exclusivo (${reason}). Se suspenden evaluaciones hasta recuperar PostgreSQL y readquirir el lock.`,
+        });
+      });
+    }
+
     void this.bootstrap();
     this.intervalId = setInterval(() => {
       void this.runCycle();
     }, this.cycleMs);
+    monitoringService.startWatchdog(this.cycleMs);
   }
 
   private async bootstrap(): Promise<void> {
     try {
       await this.reconciler.restoreOpenTrades(this.states);
-      await this.reconciler.reconcileAllOpenTrades(tradingEngine, this.states);
+      const rec = await this.reconciler.reconcileAllOpenTrades(tradingEngine, this.states);
+      if (rec.reconciledClosed > 0 || rec.pendingResolved > 0) {
+        monitoringService.recordReconciliation(rec.reconciledClosed, rec.pendingResolved);
+      }
     } catch (err: unknown) {
       workerLogger.error(`[24/7] Error restaurando trades abiertos al arranque: ${errorText(err)}`);
     }
@@ -94,6 +123,11 @@ export class TradingWorker {
   }
 
   stop(): void {
+    monitoringService.stopWatchdog();
+    if (this.unsubscribeLockLost) {
+      this.unsubscribeLockLost();
+      this.unsubscribeLockLost = null;
+    }
     if (this.intervalId) {
       clearInterval(this.intervalId);
       this.intervalId = null;
@@ -164,10 +198,39 @@ export class TradingWorker {
     }
 
     this.cycleInProgress = true;
+    const cycleStartedAt = Date.now();
     this.cycleCount++;
     this.lastCycleAt = new Date().toISOString();
 
     try {
+      // 0. Guardia de lock exclusivo en PostgreSQL: si se perdió conexión a BD,
+      //    pausar trading hasta readquirir el advisory lock y reconciliar estado.
+      if (this.enforceAdvisoryLock) {
+        const lockState = await ensureWorkerLock();
+        if (!lockState.held) {
+          workerLogger.warn(
+            '[24/7][WorkerLock] Lock exclusivo de PostgreSQL no activo; ciclo omitido para impedir split-brain.'
+          );
+          return;
+        }
+        if (lockState.reacquired) {
+          workerLogger.info(
+            '[24/7][WorkerLock] Lock readquirido tras caída de PostgreSQL; reconciliando posiciones abiertas antes de operar...'
+          );
+          await this.reconciler.restoreOpenTrades(this.states);
+          const rec = await this.reconciler.reconcileAllOpenTrades(tradingEngine, this.states);
+          if (rec.reconciledClosed > 0 || rec.pendingResolved > 0) {
+            monitoringService.recordReconciliation(rec.reconciledClosed, rec.pendingResolved);
+          }
+          void monitoringService.emitOpsAlert({
+            severity: 'info',
+            code: 'WORKER_LOCK_REACQUIRED',
+            title: 'Worker recuperado tras caída de PostgreSQL',
+            message: `Lock exclusivo readquirido y posiciones reconciliadas (cerradas=${rec.reconciledClosed}, pending=${rec.pendingResolved}).`,
+          });
+        }
+      }
+
       // 1. Verificar controles globales en caliente (motor de riesgo y módulo worker)
       if (isPausedByRiskSync()) {
         return;
@@ -215,6 +278,12 @@ export class TradingWorker {
       }
 
       for (const strategy of strategies) {
+        if (this.enforceAdvisoryLock && !isWorkerLockHeld()) {
+          workerLogger.error(
+            `[24/7][WorkerLock] Lock perdido en mitad del ciclo; deteniendo evaluación inmediatamente antes de estrategia #${strategy.id}.`
+          );
+          break;
+        }
         try {
           await this.runner.processStrategy(
             strategy,
@@ -233,16 +302,42 @@ export class TradingWorker {
       // 5. Reconciliación periódica con brokers reales (cada 2 ciclos ~60s)
       const reconcileEvery = Math.max(1, parseInt(process.env.WORKER_RECONCILE_CYCLES || '2', 10));
       if (this.cycleCount % reconcileEvery === 0) {
-        await this.reconciler.reconcileAllOpenTrades(tradingEngine, this.states);
+        const rec = await this.reconciler.reconcileAllOpenTrades(tradingEngine, this.states);
+        if (rec.reconciledClosed > 0 || rec.pendingResolved > 0) {
+          monitoringService.recordReconciliation(rec.reconciledClosed, rec.pendingResolved);
+        }
       }
 
       await this.reconciler.cleanupClosedStates(
         this.states,
         strategies.map((s) => s.id)
       );
+      const durationMs = Date.now() - cycleStartedAt;
+      monitoringService.recordWorkerCycle(durationMs);
+      const snap = monitoringService.getSnapshot();
+      void writeWorkerHeartbeat({
+        startedAt: new Date(this.startTime || Date.now()).toISOString(),
+        lastCycleAt: this.lastCycleAt || new Date().toISOString(),
+        cycleCount: this.cycleCount,
+        cycleDurationMs: durationMs,
+        activeStrategies: this.states.size,
+        openPositions: [...this.states.values()].filter((s) => s.inPosition).length,
+        wsConnected: binanceWs.isConnected(),
+        lastBackupAt: snap.backup.lastBackupAt,
+        lastBackupStatus: snap.backup.lastBackupStatus,
+      });
+      if (this.cycleCount === 1 || this.cycleCount % 10 === 0) {
+        recordStabilityEvent({
+          type: 'worker.cycle',
+          ok: true,
+          message: `Ciclo #${this.cycleCount} completado en ${durationMs}ms`,
+          meta: { activeStrategies: this.states.size, openPositions: [...this.states.values()].filter((s) => s.inPosition).length },
+        });
+      }
     } catch (err: unknown) {
       const text = errorText(err);
       workerLogger.error(`Error general en ciclo 24/7: ${text}`);
+      monitoringService.recordWorkerError(text);
       if (text && text !== 'Error sin mensaje') {
         this.errors.push(`Cycle: ${text}`);
         if (this.errors.length > 100) this.errors = this.errors.slice(-50);

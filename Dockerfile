@@ -1,22 +1,20 @@
-# Orion backend — producción (Node 20 + pnpm)
-# Aditivo: no cambia pnpm dev ni Render.
+# Orion backend — producción 24/7 (Node 20 + pnpm 11 con security overrides)
 FROM node:20-bookworm-slim AS deps
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 make g++ cmake pkg-config \
   && rm -rf /var/lib/apt/lists/* \
-  && corepack enable && corepack prepare pnpm@9.15.0 --activate
-COPY package.json pnpm-lock.yaml ./
-# pnpm-workspace.yaml del repo solo define allowBuilds; no es workspace (rompe `pnpm install` en Docker)
+  && corepack enable && corepack prepare pnpm@11.9.0 --activate
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 
 FROM node:20-bookworm-slim AS build
 WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+RUN corepack enable && corepack prepare pnpm@11.9.0 --activate
 COPY --from=deps /app/node_modules ./node_modules
-COPY package.json pnpm-lock.yaml tsconfig.json ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
 COPY src ./src
-RUN pnpm exec tsc
+RUN pnpm exec tsc && pnpm prune --prod
 
 FROM node:20-bookworm-slim AS runner
 WORKDIR /app
@@ -24,9 +22,9 @@ ENV NODE_ENV=production
 ENV PORT=3008
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
-  && corepack enable && corepack prepare pnpm@9.15.0 --activate
-COPY package.json pnpm-lock.yaml ./
-COPY --from=deps /app/node_modules ./node_modules
+  && mkdir -p /app/logs /app/backups
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 EXPOSE 3008
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \

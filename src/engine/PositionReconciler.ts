@@ -24,11 +24,12 @@ export interface ReconcileBrokerFetcher {
 
 export class PositionReconciler {
   /**
-   * Sincroniza y restaura en memoria las posiciones que figuren con status 'open' en la base de datos.
+   * Sincroniza y restaura en memoria las posiciones 'open' y bloquea estrategias con trades 'pending'
+   * sin reconciliar para impedir que un nuevo Worker líder duplique operaciones en vuelo.
    */
   async restoreOpenTrades(states: Map<number, StrategyState>): Promise<number> {
     try {
-      const openTrades = await Trade.findAll({ where: { status: 'open' } });
+      const openTrades = await Trade.findAll({ where: { status: { [Op.in]: ['open', 'pending'] } } });
       const byStrategy = new Map<number, Trade[]>();
 
       for (const trade of openTrades) {
@@ -263,11 +264,10 @@ export class PositionReconciler {
           reconciledClosed += res.reconciledClosed;
         }
 
-        // 2. Resolver trades pending huérfanos (>2 min)
-        const stalePending = group.trades.filter(
-          (t) => t.status === 'pending' && now - new Date(t.openedAt).getTime() > STALE_PENDING_MS
-        );
-        for (const pending of stalePending) {
+        // 2. Resolver trades pending (verificación inmediata contra posiciones reales del broker;
+        //    solo se marcan como failed si no existen en el broker y superan STALE_PENDING_MS).
+        const pendingTrades = group.trades.filter((t) => t.status === 'pending');
+        for (const pending of pendingTrades) {
           const matchedPos = brokerPositions.find(
             (p) =>
               p.symbol.toUpperCase() === pending.symbol.toUpperCase() &&
@@ -303,12 +303,15 @@ export class PositionReconciler {
             workerLogger.info(
               `[Reconciler] Trade pending #${pending.id} recuperado como abierto (ticket=${matchedPos.ticket}) y rehidratado en memoria.`
             );
-          } else {
+          } else if (now - new Date(pending.openedAt).getTime() > STALE_PENDING_MS) {
             await pending.update({
               status: 'failed',
               closedAt: new Date(),
               closeReason: 'reconciled_stale_pending_not_found',
             });
+            if (states && pending.strategyId && states.get(pending.strategyId)?.tradeId === pending.id) {
+              states.delete(pending.strategyId);
+            }
             pendingResolved++;
             workerLogger.warn(
               `[Reconciler] Trade pending huérfano #${pending.id} marcado como failed (no existe en broker).`
