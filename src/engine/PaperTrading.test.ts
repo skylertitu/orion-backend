@@ -1,5 +1,6 @@
 import { executionModeOf, isPaperTradingForced } from './executionMode';
 import { tradingEngine } from './TradingEngine';
+import { BinanceAdapter } from './adapters/BinanceAdapter';
 import { paperTradingService } from '../services/paperTrading.service';
 import { Trade, BrokerAccount } from '../models';
 import { IBrokerAdapter } from './IBrokerAdapter';
@@ -124,6 +125,7 @@ describe('Paper Trading Engine & Safety Tests', () => {
       };
 
       jest.spyOn(Trade, 'findOne').mockResolvedValue(mockTrade as any);
+      jest.spyOn(BinanceAdapter.prototype, 'getPrice').mockResolvedValue(50000);
       jest.spyOn(BrokerAccount, 'findOne').mockResolvedValue({
         id: 10,
         userId: 1,
