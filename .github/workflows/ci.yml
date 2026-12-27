@@ -29,7 +29,6 @@ jobs:
     env:
       NODE_ENV: test
       ORION_ENV: test
-      PAPER_TRADING: 'true'
       DATABASE_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/orion_ci
       JWT_SECRET: ci_test_only_jwt_secret_key_0123456789abcdef0123456789
       ENCRYPTION_KEY: ci_test_only_encryption_key_0123456789abcdef0123456789
@@ -58,8 +57,8 @@ jobs:
       - name: TypeScript typecheck
         run: pnpm run lint
 
-      - name: Run Jest tests
-        run: pnpm test --runInBand
-
       - name: Build project
         run: pnpm run build
+
+      - name: Run Jest tests
+        run: pnpm test --runInBand
