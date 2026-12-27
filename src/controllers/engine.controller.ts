@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
 import { tradingEngine } from '../engine/TradingEngine';
 import { BrokerId, UnifiedOrder } from '../engine/engine.types';
+import { isPaperTradingForced } from '../engine/executionMode';
+import { assertCanOpen, recordBrokerResult } from '../services/risk.service';
 import { ApiResponse } from '../types';
 import { logger } from '../utils/logger';
 import { Trade } from '../models';
@@ -44,53 +46,135 @@ export const executeOrder = async (req: Request, res: Response) => {
       return res.status(400).json(response);
     }
 
+    const qtyNum = quantity ? Number(quantity) : undefined;
+    const lotNum = lot ? Number(lot) : undefined;
+    if ((qtyNum !== undefined && (!Number.isFinite(qtyNum) || qtyNum <= 0)) ||
+        (lotNum !== undefined && (!Number.isFinite(lotNum) || lotNum <= 0))) {
+      response.success = false;
+      response.error = 'La cantidad o lote debe ser un número mayor a 0';
+      return res.status(400).json(response);
+    }
+
+    const parsedBrokerAccountId = brokerAccountId ? Number(brokerAccountId) : undefined;
+    const refPrice = await tradingEngine
+      .getPrice(broker as BrokerId, String(symbol).toUpperCase(), userId, parsedBrokerAccountId)
+      .catch(() => 0);
+    const notionalUsd = refPrice > 0 ? (qtyNum ?? lotNum ?? 0) * refPrice : 0;
+
+    // Validar motor de riesgo (pérdida diaria, tope por orden, posiciones máximas)
+    const riskCheck = await assertCanOpen({
+      notionalUsd,
+      symbol: String(symbol).toUpperCase(),
+      userId,
+      brokerAccountId: parsedBrokerAccountId,
+    });
+    if (!riskCheck.ok) {
+      logger.warn(`[engine][Risk] Orden manual bloqueada user=${userId}: ${riskCheck.reason}`);
+      response.success = false;
+      response.error = `Bloqueado por riesgo: ${riskCheck.reason}`;
+      return res.status(403).json(response);
+    }
+
     const clientOrderId = req.body.clientOrderId || `orion_man_u${userId}_${Date.now()}`;
     const order: UnifiedOrder = {
       broker: broker as BrokerId,
-      symbol,
+      symbol: String(symbol).toUpperCase(),
       side,
-      quantity: quantity ? Number(quantity) : undefined,
-      lot: lot ? Number(lot) : undefined,
+      quantity: qtyNum,
+      lot: lotNum,
       sl: sl ? Number(sl) : undefined,
       tp: tp ? Number(tp) : undefined,
       comment,
       userId,
-      brokerAccountId: brokerAccountId ? Number(brokerAccountId) : undefined,
+      brokerAccountId: parsedBrokerAccountId,
       clientOrderId,
     };
 
+    // Write-Ahead: crear registro pending antes de enviar la orden real al broker
+    let pendingTrade: Trade | null = null;
+    if (userId) {
+      pendingTrade = await Trade.create({
+        userId,
+        strategyId: null,
+        brokerAccountId: parsedBrokerAccountId ?? null,
+        broker: order.broker,
+        symbol: order.symbol,
+        side: order.side,
+        quantity: order.quantity ?? null,
+        lot: order.lot ?? null,
+        ticket: null,
+        status: 'pending',
+        entryPrice: refPrice || 0,
+        openedAt: new Date(),
+        raw: {
+          source: 'manual',
+          clientOrderId,
+          comment: comment || null,
+          sl: order.sl ?? null,
+          tp: order.tp ?? null,
+        },
+      }).catch((err: unknown) => {
+        logger.warn(`[engine] No se pudo crear Trade pending: ${err instanceof Error ? err.message : err}`);
+        return null;
+      });
+    }
+
+    order.pendingTradeId = pendingTrade?.id;
+    order.notionalUsd = notionalUsd;
+    order.skipRiskCheck = true;
+
     const result = await tradingEngine.execute(order);
+    await recordBrokerResult(result.success, result.error).catch(() => {});
 
     if (!result.success) {
       logger.error(
         `[engine] Error al enviar orden ${order.side} ${order.symbol} en ${order.broker}: ${result.error}`
       );
-      if (userId) {
-        try {
-          await Trade.create({
-            userId,
-            strategyId: null,
-            brokerAccountId: result.brokerAccountId ?? order.brokerAccountId ?? null,
-            broker: order.broker,
-            symbol: order.symbol.toUpperCase(),
-            side: order.side,
-            quantity: order.quantity ?? null,
-            lot: order.lot ?? null,
-            ticket: result.ticket != null ? String(result.ticket) : null,
-            status: 'failed',
-            entryPrice: result.executedPrice || 0,
-            openedAt: new Date(),
-            closedAt: new Date(),
-            closeReason: result.error || 'Rechazada por el broker',
+      if (result.uncertain && pendingTrade) {
+        await pendingTrade
+          .update({
             raw: {
               ...(result.raw || {}),
+              source: 'manual',
               clientOrderId,
+              ambiguousNetwork: true,
               error: result.error,
             },
-          });
-        } catch (err: unknown) {
-          logger.warn(`[engine] Orden fallida pero no se persistió: ${err instanceof Error ? err.message : err}`);
-        }
+          })
+          .catch(() => {});
+        response.success = false;
+        response.error = `Respuesta incierta del broker (${result.error}). La orden quedó en estado pendiente para reconciliación; no reenvíes manualmente sin verificar.`;
+        response.data = result;
+        return res.status(504).json(response);
+      }
+      const failedPatch = {
+        brokerAccountId: result.brokerAccountId ?? order.brokerAccountId ?? null,
+        ticket: result.ticket != null ? String(result.ticket) : null,
+        status: 'failed' as const,
+        entryPrice: result.executedPrice || refPrice || 0,
+        closedAt: new Date(),
+        closeReason: (result.error || 'Rechazada por el broker').slice(0, 80),
+        raw: {
+          ...(result.raw || {}),
+          source: 'manual',
+          clientOrderId,
+          error: result.error,
+        },
+      };
+      if (pendingTrade) {
+        await pendingTrade.update(failedPatch).catch(() => {});
+      } else if (userId) {
+        await Trade.create({
+          userId,
+          strategyId: null,
+          broker: order.broker,
+          symbol: order.symbol,
+          side: order.side,
+          quantity: order.quantity ?? null,
+          lot: order.lot ?? null,
+          openedAt: new Date(),
+          ...failedPatch,
+        }).catch(() => {});
       }
       response.success = false;
       response.error = result.error;
@@ -98,31 +182,38 @@ export const executeOrder = async (req: Request, res: Response) => {
       return res.status(400).json(response);
     }
 
-    if (userId) {
-      try {
-        await Trade.create({
-          userId,
-          strategyId: null,
-          brokerAccountId: result.brokerAccountId ?? order.brokerAccountId ?? null,
-          broker: order.broker,
-          symbol: order.symbol.toUpperCase(),
-          side: order.side,
-          quantity: order.quantity ?? null,
-          lot: order.lot ?? null,
-          ticket: result.ticket != null ? String(result.ticket) : null,
-          status: 'open',
-          entryPrice: result.executedPrice || 0,
-          openedAt: new Date(),
-          raw: {
-            ...(result.raw || {}),
-            clientOrderId,
-            sl: order.sl ?? null,
-            tp: order.tp ?? null,
-          },
-        });
-      } catch (err: unknown) {
-        logger.warn(`[engine] Orden ok pero no se persistió: ${err instanceof Error ? err.message : err}`);
-      }
+    const openPatch = {
+      brokerAccountId: result.brokerAccountId ?? order.brokerAccountId ?? null,
+      ticket: result.ticket != null ? String(result.ticket) : null,
+      status: 'open' as const,
+      entryPrice: result.executedPrice || refPrice || 0,
+      raw: {
+        ...(result.raw || {}),
+        source: 'manual',
+        clientOrderId,
+        comment: comment || null,
+        sl: order.sl ?? null,
+        tp: order.tp ?? null,
+      },
+    };
+    if (pendingTrade) {
+      await pendingTrade.update(openPatch).catch((err: unknown) => {
+        logger.error(`[engine] CRÍTICO: orden ejecutada en broker (ticket=${result.ticket}) pero falló update Trade #${pendingTrade!.id}: ${err instanceof Error ? err.message : err}`);
+      });
+    } else if (userId) {
+      await Trade.create({
+        userId,
+        strategyId: null,
+        broker: order.broker,
+        symbol: order.symbol,
+        side: order.side,
+        quantity: order.quantity ?? null,
+        lot: order.lot ?? null,
+        openedAt: new Date(),
+        ...openPatch,
+      }).catch((err: unknown) => {
+        logger.error(`[engine] CRÍTICO: orden ejecutada en broker (ticket=${result.ticket}) pero no se persistió: ${err instanceof Error ? err.message : err}`);
+      });
     }
 
     logger.info(
@@ -401,6 +492,11 @@ export const handleKillSwitch = async (req: Request, res: Response) => {
 export const getPaperSummary = async (req: Request, res: Response) => {
   const response: ApiResponse = { success: true };
   try {
+    if (!isPaperTradingForced()) {
+      response.success = false;
+      response.error = 'El modo DEMO/Paper fue deshabilitado. Orion opera exclusivamente en modo REAL.';
+      return res.status(403).json(response);
+    }
     const userId = getUserId(req);
     if (!userId) {
       response.success = false;
@@ -421,6 +517,11 @@ export const getPaperSummary = async (req: Request, res: Response) => {
 export const resetPaperAccount = async (req: Request, res: Response) => {
   const response: ApiResponse = { success: true };
   try {
+    if (!isPaperTradingForced()) {
+      response.success = false;
+      response.error = 'El modo DEMO/Paper fue deshabilitado. Orion opera exclusivamente en modo REAL.';
+      return res.status(403).json(response);
+    }
     const userId = getUserId(req);
     if (!userId) {
       response.success = false;

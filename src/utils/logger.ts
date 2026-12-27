@@ -58,6 +58,13 @@ if (NODE_ENV !== 'production') {
       format: consoleFormat,
     })
   );
+} else {
+  // En producción (Docker / PM2 / Render), emitir JSON estructurado a stdout para recolectores de logs
+  logger.add(
+    new winston.transports.Console({
+      format: fileFormat,
+    })
+  );
 }
 
 export const tradeLogger = logger.child({ module: 'trade' });

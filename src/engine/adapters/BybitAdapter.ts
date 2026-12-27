@@ -8,6 +8,8 @@ import { BrokerId, BrokerPosition, OrderResult, UnifiedOrder } from '../engine.t
 import { BrokerAccountType, BrokerEnvironment } from '../../types';
 import { isCcxtEnabled } from '../ccxt/ccxtConfig';
 import { createCcxtExchange } from '../ccxt/ccxtFactory';
+import { isPaperTradingForced } from '../executionMode';
+import { getOrionStage } from '../../config/environmentGuard';
 import {
   ccxtClosePosition,
   ccxtFetchPrice,
@@ -106,6 +108,18 @@ export class BybitAdapter implements IBrokerAdapter {
     return price;
   }
 
+  private assertSafeStagingExecution(): string | null {
+    if (getOrionStage() === 'staging' || isPaperTradingForced()) {
+      if (this.environment !== 'testnet') {
+        return 'Bloqueo de seguridad staging/paper: prohibido operar en Bybit Mainnet. Usa environment=testnet.';
+      }
+      if (process.env.ALLOW_TESTNET_EXECUTION !== 'true') {
+        return 'Bloqueo de seguridad staging/paper: Bybit Testnet requiere autorización explícita (ALLOW_TESTNET_EXECUTION=true).';
+      }
+    }
+    return null;
+  }
+
   async executeOrder(order: UnifiedOrder): Promise<OrderResult> {
     const symbol = order.symbol.toUpperCase();
     const qty = String(order.quantity ?? order.lot ?? 0);
@@ -134,6 +148,18 @@ export class BybitAdapter implements IBrokerAdapter {
         symbol,
         side: order.side,
         error: 'Sin credenciales Bybit. Conecta una cuenta o activa PAPER_TRADING=true.',
+      };
+    }
+
+    // Defensa en profundidad: en staging o PAPER_TRADING=true jamás enviar órdenes reales a Bybit Mainnet
+    const stagingBlock = this.assertSafeStagingExecution();
+    if (stagingBlock) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        symbol,
+        side: order.side,
+        error: stagingBlock,
       };
     }
 
@@ -266,6 +292,18 @@ export class BybitAdapter implements IBrokerAdapter {
         symbol: '',
         side: 'sell',
         raw: { mode: 'paper_trading' },
+      };
+    }
+
+    const stagingBlock = this.assertSafeStagingExecution();
+    if (stagingBlock) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        ticket,
+        symbol: '',
+        side: 'sell',
+        error: stagingBlock,
       };
     }
 

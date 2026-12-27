@@ -5,13 +5,53 @@ const ALGO = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
 
+const WEAK_KEY_PATTERNS = [
+  'changeme',
+  'orion-docker-local',
+  'default',
+  'secret',
+  'password',
+  '123456',
+  'example',
+  'test-key',
+];
+
+/**
+ * Audita y valida la fortaleza de ENCRYPTION_KEY en staging/producción.
+ * Lanza error en arranque si falta, tiene < 32 caracteres o coincide con placeholders conocidos.
+ */
+export function assertEncryptionKeySecurity(env = process.env): { ok: true; source: 'ENCRYPTION_KEY' | 'JWT_SECRET_DEV' } {
+  const dedicated = (env.ENCRYPTION_KEY || '').trim();
+  const isProdLike = env.NODE_ENV === 'production' || env.ORION_ENV === 'staging' || env.ORION_ENV === 'production';
+
+  if (isProdLike) {
+    if (!dedicated) {
+      throw new Error('ENCRYPTION_KEY es obligatorio en staging y producción (mínimo 32 caracteres aleatorios).');
+    }
+    if (dedicated.length < 32) {
+      throw new Error(`ENCRYPTION_KEY demasiado corta (${dedicated.length} chars). Se requieren al menos 32 caracteres.`);
+    }
+    const lower = dedicated.toLowerCase();
+    for (const pattern of WEAK_KEY_PATTERNS) {
+      if (lower.includes(pattern)) {
+        throw new Error(`ENCRYPTION_KEY contiene un patrón inseguro/placeholder ("${pattern}"). Genera una clave aleatoria con openssl rand -hex 32.`);
+      }
+    }
+    return { ok: true, source: 'ENCRYPTION_KEY' };
+  }
+
+  if (dedicated) return { ok: true, source: 'ENCRYPTION_KEY' };
+  if ((env.JWT_SECRET || '').trim()) return { ok: true, source: 'JWT_SECRET_DEV' };
+  throw new Error('ENCRYPTION_KEY es requerido para cifrar credenciales');
+}
+
 function getEncryptionKey(): Buffer {
   const dedicated = (process.env.ENCRYPTION_KEY || '').trim();
   if (dedicated) {
     return crypto.createHash('sha256').update(dedicated).digest();
   }
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('ENCRYPTION_KEY es obligatorio en producción');
+  if (process.env.NODE_ENV === 'production' || process.env.ORION_ENV === 'staging' || process.env.ORION_ENV === 'production') {
+    throw new Error('ENCRYPTION_KEY es obligatorio en staging/producción');
   }
   const fallback = (process.env.JWT_SECRET || '').trim();
   if (!fallback) {

@@ -1,20 +1,35 @@
+import { Op } from 'sequelize';
 import Trade from '../models/Trade';
 import { workerLogger } from '../utils/logger';
 import { StrategyState } from './StrategyState';
 import { BrokerId, BrokerPosition } from './engine.types';
+import { signedPnlRatio } from './pnl';
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
 }
 
+const STALE_PENDING_MS = 2 * 60 * 1000;
+
+export interface ReconcileBrokerFetcher {
+  getPositions?: (broker: BrokerId, userId: number, brokerAccountId?: number) => Promise<BrokerPosition[]>;
+  getPositionsStrict?: (
+    broker: BrokerId,
+    userId: number,
+    brokerAccountId?: number
+  ) => Promise<{ positions: BrokerPosition[]; supportsPositionTickets: boolean }>;
+  getPrice?: (broker: BrokerId, symbol: string, userId?: number, brokerAccountId?: number) => Promise<number>;
+}
+
 export class PositionReconciler {
   /**
-   * Sincroniza y restaura en memoria las posiciones que figuren con status 'open' en la base de datos.
+   * Sincroniza y restaura en memoria las posiciones 'open' y bloquea estrategias con trades 'pending'
+   * sin reconciliar para impedir que un nuevo Worker líder duplique operaciones en vuelo.
    */
   async restoreOpenTrades(states: Map<number, StrategyState>): Promise<number> {
     try {
-      const openTrades = await Trade.findAll({ where: { status: 'open' } });
+      const openTrades = await Trade.findAll({ where: { status: { [Op.in]: ['open', 'pending'] } } });
       const byStrategy = new Map<number, Trade[]>();
 
       for (const trade of openTrades) {
@@ -82,7 +97,8 @@ export class PositionReconciler {
     brokerId: BrokerId,
     brokerPositions: BrokerPosition[],
     states?: Map<number, StrategyState>,
-    brokerAccountId?: number
+    brokerAccountId?: number,
+    priceResolver?: (symbol: string) => Promise<number>
   ): Promise<{ reconciledClosed: number; openMatched: number }> {
     try {
       const openTrades = await Trade.findAll({
@@ -104,8 +120,22 @@ export class PositionReconciler {
           openMatched++;
         } else {
           reconciledClosed++;
+          const entry = Number(trade.entryPrice) || 0;
+          let exitPrice: number | null = null;
+          let pnlPct: number | null = null;
+          if (priceResolver) {
+            const marketPrice = await priceResolver(trade.symbol).catch(() => 0);
+            if (marketPrice > 0) {
+              exitPrice = marketPrice;
+              if (entry > 0) {
+                pnlPct = signedPnlRatio(trade.side, entry, marketPrice);
+              }
+            }
+          }
           await trade.update({
             status: 'closed',
+            ...(exitPrice != null ? { exitPrice } : {}),
+            ...(pnlPct != null ? { pnlPct } : {}),
             closedAt: new Date(),
             closeReason: 'reconciled_closed_on_broker',
           });
@@ -127,6 +157,173 @@ export class PositionReconciler {
     } catch (err: unknown) {
       workerLogger.error(`[Reconciler] Error en reconciliación con broker: ${errorText(err)}`);
       return { reconciledClosed: 0, openMatched: 0 };
+    }
+  }
+
+  /**
+   * Reconciliación integral ejecutada por el TradingWorker 24/7:
+   * 1. Verifica cada trade 'open' contra las posiciones reales de su broker.
+   * 2. Recupera o expira trades 'pending' huérfanos (>2 min) si hubo caída en medio de una ejecución.
+   */
+  async reconcileAllOpenTrades(
+    fetcher: ReconcileBrokerFetcher,
+    states?: Map<number, StrategyState>
+  ): Promise<{ groupsChecked: number; reconciledClosed: number; pendingResolved: number }> {
+    try {
+      const candidates = await Trade.findAll({
+        where: {
+          status: { [Op.in]: ['open', 'pending'] },
+        },
+      });
+      if (candidates.length === 0) {
+        return { groupsChecked: 0, reconciledClosed: 0, pendingResolved: 0 };
+      }
+
+      const groups = new Map<
+        string,
+        { userId: number; broker: BrokerId; brokerAccountId?: number; trades: Trade[] }
+      >();
+
+      for (const t of candidates) {
+        const broker = t.broker as BrokerId;
+        const key = `${t.userId}:${broker}:${t.brokerAccountId ?? 'default'}`;
+        if (!groups.has(key)) {
+          groups.set(key, {
+            userId: t.userId,
+            broker,
+            brokerAccountId: t.brokerAccountId ?? undefined,
+            trades: [],
+          });
+        }
+        groups.get(key)!.trades.push(t);
+      }
+
+      let groupsChecked = 0;
+      let reconciledClosed = 0;
+      let pendingResolved = 0;
+      const now = Date.now();
+
+      for (const group of groups.values()) {
+        // Omitir cuentas sin broker real o trades estrictamente simulados
+        const hasRealNonSimulated = group.trades.some(
+          (t) => !String(t.ticket || '').startsWith('SIMULATED-')
+        );
+        if (!hasRealNonSimulated) continue;
+
+        let brokerPositions: BrokerPosition[] = [];
+        let supportsPositionTickets = true;
+        try {
+          if (fetcher.getPositionsStrict) {
+            const strict = await fetcher.getPositionsStrict(
+              group.broker,
+              group.userId,
+              group.brokerAccountId
+            );
+            brokerPositions = strict.positions;
+            supportsPositionTickets = strict.supportsPositionTickets;
+          } else if (fetcher.getPositions) {
+            brokerPositions = await fetcher.getPositions(
+              group.broker,
+              group.userId,
+              group.brokerAccountId
+            );
+          } else {
+            continue;
+          }
+        } catch (err: unknown) {
+          workerLogger.warn(
+            `[Reconciler] Broker ${group.broker} no respondió para user=${group.userId}; se reintentará en el próximo ciclo (${errorText(err)})`
+          );
+          continue;
+        }
+
+        groupsChecked++;
+
+        // En Spot (Binance/Bybit sin Futuros), las compras Market ejecutadas NO aparecen en openOrders.
+        // Nunca cerrar automáticamente trades abiertos Spot solo porque openOrders venga vacío.
+        if (!supportsPositionTickets) {
+          workerLogger.info(
+            `[Reconciler] ${group.broker} Spot (user=${group.userId}): se omiten cierres automáticos por ausencia en openOrders para proteger posiciones reales Spot.`
+          );
+          continue;
+        }
+
+        // 1. Reconciliar trades abiertos (solo brokers con posiciones por ticket: MT5 / Futuros)
+        const hasOpen = group.trades.some((t) => t.status === 'open');
+        if (hasOpen) {
+          const res = await this.reconcileWithBroker(
+            group.userId,
+            group.broker,
+            brokerPositions,
+            states,
+            group.brokerAccountId,
+            fetcher.getPrice
+              ? (sym) => fetcher.getPrice!(group.broker, sym, group.userId, group.brokerAccountId)
+              : undefined
+          );
+          reconciledClosed += res.reconciledClosed;
+        }
+
+        // 2. Resolver trades pending (verificación inmediata contra posiciones reales del broker;
+        //    solo se marcan como failed si no existen en el broker y superan STALE_PENDING_MS).
+        const pendingTrades = group.trades.filter((t) => t.status === 'pending');
+        for (const pending of pendingTrades) {
+          const matchedPos = brokerPositions.find(
+            (p) =>
+              p.symbol.toUpperCase() === pending.symbol.toUpperCase() &&
+              p.side === pending.side
+          );
+          if (matchedPos) {
+            const recoveredEntry = matchedPos.openPrice || Number(pending.entryPrice) || 0;
+            await pending.update({
+              status: 'open',
+              ticket: String(matchedPos.ticket),
+              entryPrice: recoveredEntry,
+              raw: { ...(pending.raw || {}), recoveredFromPending: true },
+            });
+            // VAL-04: Rehidratar estado en memoria para evitar apertura duplicada en el siguiente ciclo
+            if (states && pending.strategyId) {
+              states.set(pending.strategyId, {
+                strategyId: pending.strategyId,
+                inPosition: true,
+                side: pending.side,
+                entryPrice: recoveredEntry,
+                entryTime: new Date(pending.openedAt).getTime(),
+                ticket: String(matchedPos.ticket),
+                tradeId: pending.id,
+                quantity:
+                  pending.quantity != null
+                    ? Number(pending.quantity)
+                    : pending.lot != null
+                      ? Number(pending.lot)
+                      : undefined,
+              });
+            }
+            pendingResolved++;
+            workerLogger.info(
+              `[Reconciler] Trade pending #${pending.id} recuperado como abierto (ticket=${matchedPos.ticket}) y rehidratado en memoria.`
+            );
+          } else if (now - new Date(pending.openedAt).getTime() > STALE_PENDING_MS) {
+            await pending.update({
+              status: 'failed',
+              closedAt: new Date(),
+              closeReason: 'reconciled_stale_pending_not_found',
+            });
+            if (states && pending.strategyId && states.get(pending.strategyId)?.tradeId === pending.id) {
+              states.delete(pending.strategyId);
+            }
+            pendingResolved++;
+            workerLogger.warn(
+              `[Reconciler] Trade pending huérfano #${pending.id} marcado como failed (no existe en broker).`
+            );
+          }
+        }
+      }
+
+      return { groupsChecked, reconciledClosed, pendingResolved };
+    } catch (err: unknown) {
+      workerLogger.error(`[Reconciler] Error en reconciliación global: ${errorText(err)}`);
+      return { groupsChecked: 0, reconciledClosed: 0, pendingResolved: 0 };
     }
   }
 }

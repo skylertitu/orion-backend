@@ -4,7 +4,7 @@
   "description": "Auto trading backend API",
   "main": "dist/app.js",
   "engines": {
-    "node": "20.x"
+    "node": "24.x"
   },
   "scripts": {
     "dev": "tsx watch src/app.ts",
@@ -16,9 +16,13 @@
     "ci": "npm run lint && npm test && npm run build",
     "worker": "node dist/worker.js",
     "worker:dev": "tsx src/worker.ts",
+    "watchdog": "node dist/watchdog.js",
+    "watchdog:dev": "tsx src/watchdog.ts",
     "db:migrate": "tsx src/db/migrate.ts up",
     "db:migrate:undo": "tsx src/db/migrate.ts down",
     "db:backup": "tsx src/db/backup.ts create",
+    "db:backup:encrypted": "tsx src/db/backup.ts encrypted",
+    "db:backup:prune": "tsx src/db/backup.ts prune",
     "db:restore": "tsx src/db/backup.ts restore",
     "lucy:stub": "tsx src/integrations/lucy/lucy.stub.server.ts"
   },
@@ -38,17 +42,14 @@
     "firebase-admin": "^14.2.0",
     "helmet": "^8.2.0",
     "jsonwebtoken": "^9.0.3",
-    "nodemailer": "^9.0.5",
+    "nodemailer": "^10.0.6",
     "pg": "^8.13.1",
-    "pg-hstore": "^2.3.4",
     "sequelize": "^6.37.5",
     "stripe": "^17.7.0",
-    "swagger-jsdoc": "^6.3.0",
-    "swagger-ui-express": "^5.0.1",
     "tweetnacl": "^1.0.3",
     "umzug": "^3.8.3",
     "winston": "^3.19.0",
-    "ws": "^8.21.1",
+    "ws": "^8.23.0",
     "zeromq": "^6.5.0"
   },
   "devDependencies": {
@@ -63,6 +64,8 @@
     "@types/swagger-ui-express": "^4.1.8",
     "@types/ws": "^8.18.1",
     "jest": "^30.4.2",
+    "swagger-jsdoc": "^6.3.0",
+    "swagger-ui-express": "^5.0.1",
     "ts-jest": "^29.4.11",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"

@@ -25,8 +25,8 @@ const router = Router();
 
 router.get('/brokers', getBrokers);
 router.get('/price', getPrice);
-router.get('/mt5/status', getMt5BridgeStatus);
-router.get('/mt5/download-bridge', downloadOrionBridge);
+router.get('/mt5/status', authMiddleware, getMt5BridgeStatus);
+router.get('/mt5/download-bridge', authMiddleware, downloadOrionBridge);
 router.get('/paper-summary', authMiddleware, getPaperSummary);
 router.post('/paper-reset', authMiddleware, resetPaperAccount);
 router.post(

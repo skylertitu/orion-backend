@@ -8,10 +8,14 @@ import { BrokerId, BrokerPosition, OrderResult, UnifiedOrder } from '../engine.t
 import { metatraderService } from '../../integrations/metatrader/mt.service';
 import { mt5NativeService } from '../../integrations/metatrader/mt5Native.service';
 import { commentForAccount, magicForAccount, parseOwnerFromComment } from '../mtIdentity';
+import { isPaperTradingForced } from '../executionMode';
+import { getOrionStage } from '../../config/environmentGuard';
 
 export interface MT5AdapterOptions {
   userId?: number;
   accountId?: number;
+  expectedLogin?: string;
+  expectedServer?: string;
 }
 
 export class MT5Adapter implements IBrokerAdapter {
@@ -20,17 +24,56 @@ export class MT5Adapter implements IBrokerAdapter {
 
   private readonly userId?: number;
   private readonly accountId?: number;
+  private readonly expectedLogin?: string;
+  private readonly expectedServer?: string;
   private readonly magic?: number;
   private readonly commentTag: string;
 
   constructor(options: MT5AdapterOptions = {}) {
     this.userId = options.userId;
     this.accountId = options.accountId;
+    this.expectedLogin = options.expectedLogin ? String(options.expectedLogin).trim() : undefined;
+    this.expectedServer = options.expectedServer ? String(options.expectedServer).trim() : undefined;
     this.magic = options.accountId ? magicForAccount(options.accountId) : undefined;
     this.commentTag =
       options.userId && options.accountId
         ? commentForAccount(options.userId, options.accountId)
         : 'Orion';
+  }
+
+  private verifyNativeSessionIdentity(account?: { login?: number | string; server?: string }): string | null {
+    const activeLogin = account?.login != null ? String(account.login).trim() : null;
+    const activeServer = account?.server != null ? String(account.server).trim() : null;
+    if (this.expectedLogin && activeLogin && activeLogin !== this.expectedLogin) {
+      return `Aislamiento MT5: la terminal abierta pertenece a la cuenta #${activeLogin}, pero tu cuenta vinculada es #${this.expectedLogin}.`;
+    }
+    if (
+      this.expectedServer &&
+      activeServer &&
+      activeServer.toLowerCase() !== this.expectedServer.toLowerCase()
+    ) {
+      return `Aislamiento MT5: el servidor activo (${activeServer}) no coincide con tu cuenta vinculada (${this.expectedServer}).`;
+    }
+    return null;
+  }
+
+  private verifyStagingDemoMode(account?: {
+    server?: string;
+    trade_mode?: number | string;
+    tradeMode?: number | string;
+    trade_mode_code?: number;
+  }): string | null {
+    if (getOrionStage() !== 'staging' && !isPaperTradingForced()) return null;
+    const rawMode = account?.trade_mode ?? account?.tradeMode;
+    const modeCode = account?.trade_mode_code;
+    const isDemoByMode =
+      rawMode === 0 ||
+      (typeof rawMode === 'string' && rawMode.trim().toLowerCase() === 'demo');
+    const codeConflict = modeCode !== undefined && modeCode !== 0;
+    if (!isDemoByMode || codeConflict) {
+      return `Bloqueo de seguridad staging/paper: la cuenta MT5 activa (${account?.server || 'desconocida'}, trade_mode=${String(rawMode ?? 'desconocido')}) no es DEMO. Prohibido operar dinero real.`;
+    }
+    return null;
   }
 
   async isConnected(): Promise<boolean> {
@@ -82,10 +125,39 @@ export class MT5Adapter implements IBrokerAdapter {
       ? `${this.commentTag} ${order.comment}`.slice(0, 31)
       : this.commentTag;
 
-    // 1. Probar conector nativo si el sidecar está activo
-    const isNative = await mt5NativeService.ping().catch(() => false);
-    if (isNative) {
-      try {
+    // 1. Probar conector nativo si el sidecar está activo y conectado a MT5
+    const isNativeAlive = await mt5NativeService.ping().catch(() => false);
+    if (isNativeAlive) {
+      const nativeStatus = await mt5NativeService.getStatus().catch(() => ({
+        connected: false,
+        sidecarRunning: false,
+        account: undefined as { login?: number | string; server?: string } | undefined,
+      }));
+      if (nativeStatus.connected) {
+        const identityErr = this.verifyNativeSessionIdentity(nativeStatus.account);
+        if (identityErr) {
+          return {
+            success: false,
+            broker: this.brokerId,
+            symbol,
+            side,
+            lot: lots,
+            error: identityErr,
+          };
+        }
+
+        const demoErr = this.verifyStagingDemoMode(nativeStatus.account);
+        if (demoErr) {
+          return {
+            success: false,
+            broker: this.brokerId,
+            symbol,
+            side,
+            lot: lots,
+            error: demoErr,
+          };
+        }
+
         const nativeRes = await mt5NativeService.executeOrder({
           symbol,
           side,
@@ -109,12 +181,31 @@ export class MT5Adapter implements IBrokerAdapter {
             raw: nativeRes,
           };
         }
-      } catch {
-        /* fallback */
+
+        return {
+          success: false,
+          broker: this.brokerId,
+          symbol,
+          side,
+          lot: lots,
+          error: nativeRes.error || 'MetaTrader 5 rechazó la orden',
+        };
       }
     }
 
-    // 2. Fallback a ZeroMQ
+    // 2. Fallback a ZeroMQ (bloqueado en staging/paper porque ZeroMQ no puede verificar trade_mode=DEMO)
+    if (getOrionStage() === 'staging' || isPaperTradingForced()) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        symbol,
+        side,
+        lot: lots,
+        error:
+          'Bloqueo de seguridad staging/paper: el conector nativo MT5 no está activo y ZeroMQ está prohibido en staging por no verificar trade_mode=DEMO.',
+      };
+    }
+
     try {
       const result = side === 'buy'
         ? await metatraderService.buyMarket(symbol, lots, order.sl ?? 0, order.tp ?? 0, comment, this.magic)
@@ -143,6 +234,13 @@ export class MT5Adapter implements IBrokerAdapter {
     try {
       const isNative = await mt5NativeService.ping().catch(() => false);
       if (isNative) {
+        const nativeStatus = await mt5NativeService.getStatus().catch(() => ({
+          connected: false,
+          account: undefined as { login?: number | string; server?: string } | undefined,
+        }));
+        if (nativeStatus.connected && this.verifyNativeSessionIdentity(nativeStatus.account)) {
+          return [];
+        }
         const nativePositions = await mt5NativeService.getPositions(this.magic).catch(() => []);
         if (nativePositions.length > 0) {
           return nativePositions.map((p) => ({
@@ -186,6 +284,69 @@ export class MT5Adapter implements IBrokerAdapter {
     }
   }
 
+  /**
+   * Variante estricta usada por PositionReconciler: lanza error si MT5 está desconectado
+   * o si la identidad login/server no coincide, en lugar de devolver [] silenciosamente.
+   */
+  async getPositionsStrict(): Promise<BrokerPosition[]> {
+    if (process.env.MT_ENABLED !== 'true') {
+      throw new Error('MetaTrader 5 deshabilitado en servidor');
+    }
+
+    const isNative = await mt5NativeService.ping().catch(() => false);
+    if (isNative) {
+      const nativeStatus = await mt5NativeService.getStatus();
+      if (!nativeStatus.connected) {
+        throw new Error('Terminal MetaTrader 5 desconectada del broker');
+      }
+      const identityErr = this.verifyNativeSessionIdentity(nativeStatus.account);
+      if (identityErr) {
+        throw new Error(identityErr);
+      }
+      const nativePositions = await mt5NativeService.getPositionsStrict(this.magic);
+      return nativePositions.map((p) => ({
+        broker: this.brokerId,
+        ticket: p.ticket,
+        symbol: p.symbol,
+        side: p.side,
+        lot: p.lot,
+        openPrice: p.openPrice,
+        currentPrice: p.currentPrice,
+        profit: p.profit,
+        sl: p.sl,
+        tp: p.tp,
+        comment: p.comment,
+        brokerAccountId: this.accountId,
+      }));
+    }
+
+    const zmqOk = await metatraderService.ping().catch(() => false);
+    if (!zmqOk) {
+      throw new Error('MetaTrader 5 no responde (ni sidecar nativo ni puente ZeroMQ)');
+    }
+    const result = await metatraderService.getPositions(this.magic);
+    if (result.status !== 'OK' || !result.positions) {
+      throw new Error(result.error || 'Error consultando posiciones MT5');
+    }
+    return result.positions
+      .filter((p) => this.ownsPosition(p.magic, p.comment))
+      .map((p) => ({
+        broker: this.brokerId,
+        ticket: p.ticket,
+        symbol: p.symbol,
+        side: p.type.toLowerCase() as 'buy' | 'sell',
+        lot: p.lots,
+        openPrice: p.openPrice,
+        currentPrice: p.currentPrice,
+        profit: p.profit,
+        sl: p.sl,
+        tp: p.tp,
+        openTime: p.openTime,
+        comment: p.comment,
+        brokerAccountId: this.accountId,
+      }));
+  }
+
   async closePosition(ticket: string | number): Promise<OrderResult> {
     if (!this.accountId || !this.magic) {
       return {
@@ -214,6 +375,36 @@ export class MT5Adapter implements IBrokerAdapter {
     try {
       const isNative = await mt5NativeService.ping().catch(() => false);
       if (isNative) {
+        const nativeStatus = await mt5NativeService.getStatus().catch(() => ({
+          connected: false,
+          account: undefined as { login?: number | string; server?: string } | undefined,
+        }));
+        const identityErr = nativeStatus.connected
+          ? this.verifyNativeSessionIdentity(nativeStatus.account)
+          : null;
+        if (identityErr) {
+          return {
+            success: false,
+            broker: this.brokerId,
+            symbol: position.symbol,
+            side: 'sell',
+            ticket,
+            error: identityErr,
+          };
+        }
+        if (nativeStatus.connected) {
+          const demoErr = this.verifyStagingDemoMode(nativeStatus.account);
+          if (demoErr) {
+            return {
+              success: false,
+              broker: this.brokerId,
+              symbol: position.symbol,
+              side: 'sell',
+              ticket,
+              error: demoErr,
+            };
+          }
+        }
         const nativeClose = await mt5NativeService.closePosition(ticket).catch(() => ({ success: false }));
         if (nativeClose.success) {
           return {
@@ -225,6 +416,18 @@ export class MT5Adapter implements IBrokerAdapter {
             brokerAccountId: this.accountId,
           };
         }
+      }
+
+      if (getOrionStage() === 'staging' || isPaperTradingForced()) {
+        return {
+          success: false,
+          broker: this.brokerId,
+          symbol: position.symbol,
+          side: 'sell',
+          ticket,
+          error:
+            'Bloqueo de seguridad staging/paper: cierre vía ZeroMQ prohibido en staging por no verificar trade_mode=DEMO.',
+        };
       }
 
       const result = await metatraderService.closePosition(Number(ticket), this.magic);

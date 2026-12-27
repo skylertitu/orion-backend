@@ -1,6 +1,11 @@
 import { Request, Response } from 'express';
 import { lucyService } from '../integrations/lucy/lucy.service';
 import { LUCY_INTEGRATION } from '../integrations/lucy/lucy.pending';
+import {
+  getLucyDirectives,
+  resetLucyDirectives,
+  saveLucyDirectives,
+} from '../services/lucyDirectives.service';
 import { ApiResponse } from '../types';
 import { routeParam } from '../utils/params';
 import { logger } from '../utils/logger';
@@ -49,6 +54,51 @@ export const getSignals = async (req: Request, res: Response) => {
     logger.error(`[lucy] Error al obtener señales: ${err.message || err}`);
     response.error = 'Error al obtener señales';
     res.status(502).json(response);
+  }
+};
+
+export const getDirectives = async (_req: Request, res: Response) => {
+  const response: ApiResponse = { success: true };
+  try {
+    response.data = await getLucyDirectives();
+    return res.json(response);
+  } catch (err: any) {
+    logger.error(`[lucy] Error leyendo directrices: ${err?.message || err}`);
+    response.success = false;
+    response.error = 'No se pudieron cargar las directrices de Lucy';
+    return res.status(500).json(response);
+  }
+};
+
+export const updateDirectives = async (req: Request, res: Response) => {
+  const response: ApiResponse = { success: true };
+  try {
+    const userId = (req as any).user?.id ?? null;
+    const saved = await saveLucyDirectives(req.body || {}, userId);
+    response.data = saved;
+    response.message = 'Directrices y métricas de Lucy actualizadas';
+    return res.json(response);
+  } catch (err: any) {
+    logger.error(`[lucy] Error actualizando directrices: ${err?.message || err}`);
+    response.success = false;
+    response.error = err?.message || 'No se pudieron guardar las directrices de Lucy';
+    return res.status(400).json(response);
+  }
+};
+
+export const resetDirectives = async (req: Request, res: Response) => {
+  const response: ApiResponse = { success: true };
+  try {
+    const userId = (req as any).user?.id ?? null;
+    const saved = await resetLucyDirectives(userId);
+    response.data = saved;
+    response.message = 'Directrices de Lucy restauradas a valores predeterminados';
+    return res.json(response);
+  } catch (err: any) {
+    logger.error(`[lucy] Error restaurando directrices: ${err?.message || err}`);
+    response.success = false;
+    response.error = err?.message || 'No se pudieron restaurar las directrices de Lucy';
+    return res.status(500).json(response);
   }
 };
 

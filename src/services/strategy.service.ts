@@ -73,7 +73,9 @@ export class StrategyService {
       err.status = 400;
       throw err;
     }
-    const cfg = (config || {}) as Record<string, unknown>;
+    const cfg = { ...((config || {}) as Record<string, unknown>) };
+    if (cfg.timeFilter === null) delete cfg.timeFilter;
+    if (cfg.brokerAccountId === null) delete cfg.brokerAccountId;
     validateStrategyConfig(cfg, false);
     return Strategy.create({
       userId,
@@ -108,6 +110,8 @@ export class StrategyService {
     }
     if (input.config !== undefined) {
       const merged = { ...(strategy.config as Record<string, unknown>), ...input.config };
+      if (input.config.timeFilter === null) delete merged.timeFilter;
+      if (input.config.brokerAccountId === null) delete merged.brokerAccountId;
       validateStrategyConfig(merged, false);
       strategy.config = merged;
     }

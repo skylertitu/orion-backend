@@ -110,7 +110,7 @@ export interface TradeAttributes {
   quantity?: number | null;
   lot?: number | null;
   ticket?: string | null;
-  status: 'open' | 'closed' | 'failed';
+  status: 'pending' | 'open' | 'closed' | 'failed';
   entryPrice: number;
   exitPrice?: number | null;
   openedAt: Date;

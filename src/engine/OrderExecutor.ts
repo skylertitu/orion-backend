@@ -1,3 +1,4 @@
+import { Op } from 'sequelize';
 import Strategy from '../models/Strategy';
 import Signal from '../models/Signal';
 import Trade from '../models/Trade';
@@ -9,8 +10,20 @@ import { workerLogger, tradeLogger } from '../utils/logger';
 import { assertCanOpen, recordBrokerResult } from '../services/risk.service';
 import { signedPnlRatio, signedPnlPct, spreadPnlRatio, spreadPnlPct } from './pnl';
 import { StrategyState } from './StrategyState';
+import { integrationRegistry } from '../integrations';
+import { recordStabilityEvent } from '../services/stabilityLog.service';
 
 export class OrderExecutor {
+  private lockGuard: (() => boolean) | null = null;
+
+  setLockGuard(guard: (() => boolean) | null): void {
+    this.lockGuard = guard;
+  }
+
+  private isLockLost(): boolean {
+    return this.lockGuard !== null && !this.lockGuard();
+  }
+
   roundQty(qty: number): number {
     if (!Number.isFinite(qty) || qty <= 0) return 0;
     if (qty >= 1) return Math.round(qty * 1000) / 1000;
@@ -28,6 +41,26 @@ export class OrderExecutor {
   ): Promise<void> {
     const state = states.get(strategy.id);
     if (state?.inPosition) return;
+    if (this.isLockLost()) {
+      workerLogger.error(`[OrderExecutor] Apertura abortada (#${strategy.id} ${config.symbol}): advisory lock perdido.`);
+      errors.push(`LockLost: apertura abortada en ${config.symbol}`);
+      return;
+    }
+
+    // Guardia persistente en PostgreSQL: impedir nueva apertura si ya existe un trade pending/open sin reconciliar
+    const existingBlockingTrade = await Trade.findOne({
+      where: {
+        strategyId: strategy.id,
+        status: { [Op.in]: ['pending', 'open'] },
+      },
+    }).catch(() => null);
+    if (existingBlockingTrade) {
+      workerLogger.warn(
+        `[OrderExecutor] Apertura bloqueada (#${strategy.id} ${config.symbol}): existe trade #${existingBlockingTrade.id} en estado "${existingBlockingTrade.status}" pendiente de reconciliación.`
+      );
+      errors.push(`PendingGuard: trade #${existingBlockingTrade.id} (${existingBlockingTrade.status}) activo`);
+      return;
+    }
 
     const notional = (config.quantity || 0) * price;
     const allowed = await assertCanOpen({
@@ -44,44 +77,192 @@ export class OrderExecutor {
     }
 
     const clientOrderId = `orion_st${strategy.id}_u${strategy.userId}_${Date.now()}`;
+    const slPrice =
+      config.stop_loss_pct && config.stop_loss_pct > 0 && price > 0
+        ? Number(
+            (side === 'buy'
+              ? price * (1 - config.stop_loss_pct / 100)
+              : price * (1 + config.stop_loss_pct / 100)
+            ).toFixed(price >= 10 ? 4 : 8)
+          )
+        : undefined;
+    const tpPrice =
+      config.take_profit_pct && config.take_profit_pct > 0 && price > 0
+        ? Number(
+            (side === 'buy'
+              ? price * (1 + config.take_profit_pct / 100)
+              : price * (1 - config.take_profit_pct / 100)
+            ).toFixed(price >= 10 ? 4 : 8)
+          )
+        : undefined;
+
     const order: UnifiedOrder = {
       broker: config.broker as BrokerId,
       symbol: config.symbol,
       side,
       quantity: config.quantity,
+      sl: slPrice,
+      tp: tpPrice,
       userId: strategy.userId,
       brokerAccountId: config.brokerAccountId,
       clientOrderId,
     };
 
+    // Write-Ahead: persistir registro pending antes de enviar al broker
+    let pendingTrade: Trade | null = null;
+    try {
+      pendingTrade = await Trade.create({
+        userId: strategy.userId,
+        strategyId: strategy.id,
+        brokerAccountId: config.brokerAccountId ?? null,
+        broker: config.broker,
+        symbol: config.symbol,
+        side,
+        quantity: config.quantity ?? null,
+        ticket: null,
+        status: 'pending',
+        entryPrice: price,
+        openedAt: new Date(),
+        raw: {
+          source: fromLucy ? 'lucy' : 'strategy',
+          clientOrderId,
+          sl: slPrice ?? null,
+          tp: tpPrice ?? null,
+        },
+      });
+    } catch (err: any) {
+      workerLogger.warn(`[OrderExecutor] No se pudo crear Trade pending: ${err.message}`);
+    }
+
+    order.pendingTradeId = pendingTrade?.id;
+    order.notionalUsd = notional;
+    order.skipRiskCheck = true;
+
+    if (this.isLockLost()) {
+      workerLogger.error(`[OrderExecutor] Envío al broker abortado (#${strategy.id} ${config.symbol}): advisory lock perdido antes de ejecutar.`);
+      if (pendingTrade) {
+        await pendingTrade
+          .update({
+            status: 'failed',
+            closedAt: new Date(),
+            closeReason: 'aborted_advisory_lock_lost',
+          })
+          .catch(() => {});
+      }
+      errors.push(`LockLost: envío abortado en ${config.symbol}`);
+      return;
+    }
+
     const result = await tradingEngine.execute(order);
     await recordBrokerResult(result.success, result.error);
+
+    // Si el Worker perdió el advisory lock MIENTRAS esperaba la respuesta del exchange:
+    // NO reenviar, NO asumir propiedad en memoria y NO sobrescribir un estado ya reconciliado por otro Worker.
+    if (this.isLockLost()) {
+      workerLogger.error(
+        `[OrderExecutor] Respuesta tardía recibida tras perder advisory lock (#${strategy.id} ${config.symbol}, success=${result.success}, ticket=${result.ticket ?? 'none'}). Se delega reconciliación al Worker líder.`
+      );
+      recordStabilityEvent({
+        type: 'order.uncertain',
+        ok: false,
+        message: `Respuesta tardía tras pérdida de advisory lock en #${strategy.id} ${config.symbol}`,
+        meta: {
+          strategyId: strategy.id,
+          clientOrderId,
+          pendingTradeId: pendingTrade?.id ?? null,
+          brokerSuccess: result.success,
+          lateTicket: result.ticket ?? null,
+        },
+      });
+      if (pendingTrade) {
+        await Trade.update(
+          {
+            raw: {
+              ...((pendingTrade.raw as Record<string, unknown>) || {}),
+              ...(result.raw || {}),
+              source: fromLucy ? 'lucy' : 'strategy',
+              clientOrderId,
+              sl: slPrice ?? null,
+              tp: tpPrice ?? null,
+              lateResponseAfterLockLoss: true,
+              uncertain: true,
+              lateBrokerSuccess: result.success,
+              lateTicket: result.ticket != null ? String(result.ticket) : null,
+              lateExecutedPrice: result.executedPrice ?? null,
+              lateError: result.error ?? null,
+            },
+          },
+          { where: { id: pendingTrade.id, status: 'pending' } }
+        ).catch(() => {});
+      }
+      errors.push(`LockLostLateResponse: #${strategy.id} ${config.symbol} delegado a reconciliación`);
+      return;
+    }
+
     if (!result.success) {
       workerLogger.error(`[OrderExecutor] Error abriendo orden: ${result.error}`);
       errors.push(`Open ${config.symbol}: ${result.error}`);
+      if (result.uncertain && pendingTrade) {
+        await pendingTrade
+          .update({
+            raw: {
+              ...(result.raw || {}),
+              source: fromLucy ? 'lucy' : 'strategy',
+              clientOrderId,
+              sl: slPrice ?? null,
+              tp: tpPrice ?? null,
+              ambiguousNetwork: true,
+              error: result.error,
+            },
+          })
+          .catch(() => {});
+        return;
+      }
+      const failedPatch = {
+        brokerAccountId: result.brokerAccountId ?? config.brokerAccountId ?? null,
+        status: 'failed' as const,
+        entryPrice: price,
+        closedAt: new Date(),
+        closeReason: (result.error || 'Rechazada por el broker').slice(0, 80),
+        raw: {
+          ...(result.raw || {}),
+          source: fromLucy ? 'lucy' : 'strategy',
+          clientOrderId,
+          sl: slPrice ?? null,
+          tp: tpPrice ?? null,
+          error: result.error,
+        },
+      };
       try {
-        await Trade.create({
-          userId: strategy.userId,
-          strategyId: strategy.id,
-          brokerAccountId: config.brokerAccountId ?? null,
-          broker: config.broker,
-          symbol: config.symbol,
-          side,
-          quantity: config.quantity ?? null,
-          status: 'failed',
-          entryPrice: price,
-          openedAt: new Date(),
-          closedAt: new Date(),
-          closeReason: result.error || 'Rechazada por el broker',
-          raw: {
-            ...(result.raw || {}),
-            clientOrderId,
-            error: result.error,
-          },
-        });
+        if (pendingTrade) {
+          await pendingTrade.update(failedPatch);
+        } else {
+          await Trade.create({
+            userId: strategy.userId,
+            strategyId: strategy.id,
+            broker: config.broker,
+            symbol: config.symbol,
+            side,
+            quantity: config.quantity ?? null,
+            openedAt: new Date(),
+            ...failedPatch,
+          });
+        }
       } catch (err: any) {
         workerLogger.warn(`[OrderExecutor] No se pudo persistir trade fallido: ${err.message}`);
       }
+      void integrationRegistry.dispatchEvent({
+        type: 'trade.failed',
+        userId: strategy.userId,
+        title: `Orden rechazada (${strategy.name})`,
+        message: result.error || 'Rechazada por el broker',
+        symbol: config.symbol,
+        side,
+        broker: config.broker,
+        price,
+        strategyId: strategy.id,
+        timestamp: Date.now(),
+      });
       return;
     }
 
@@ -96,27 +277,38 @@ export class OrderExecutor {
     });
     if (lastSignal) await lastSignal.update({ executed: true });
 
-    let tradeId: number | undefined;
+    let tradeId: number | undefined = pendingTrade?.id;
+    const openPatch = {
+      brokerAccountId: result.brokerAccountId ?? config.brokerAccountId ?? null,
+      signalId: lastSignal?.id ?? null,
+      ticket: result.ticket != null ? String(result.ticket) : null,
+      status: 'open' as const,
+      entryPrice: result.executedPrice || price,
+      raw: {
+        ...(result.raw || {}),
+        source: fromLucy ? 'lucy' : 'strategy',
+        clientOrderId,
+        sl: slPrice ?? null,
+        tp: tpPrice ?? null,
+      },
+    };
     try {
-      const trade = await Trade.create({
-        userId: strategy.userId,
-        strategyId: strategy.id,
-        brokerAccountId: config.brokerAccountId ?? null,
-        signalId: lastSignal?.id ?? null,
-        broker: config.broker,
-        symbol: config.symbol,
-        side,
-        quantity: config.quantity ?? null,
-        ticket: result.ticket != null ? String(result.ticket) : null,
-        status: 'open',
-        entryPrice: result.executedPrice || price,
-        openedAt: new Date(),
-        raw: {
-          ...(result.raw || {}),
-          clientOrderId,
-        },
-      });
-      tradeId = trade.id;
+      if (pendingTrade) {
+        await pendingTrade.update(openPatch);
+        tradeId = pendingTrade.id;
+      } else {
+        const trade = await Trade.create({
+          userId: strategy.userId,
+          strategyId: strategy.id,
+          broker: config.broker,
+          symbol: config.symbol,
+          side,
+          quantity: config.quantity ?? null,
+          openedAt: new Date(),
+          ...openPatch,
+        });
+        tradeId = trade.id;
+      }
     } catch (err: any) {
       workerLogger.error(`[OrderExecutor] No se pudo persistir trade abierto: ${err.message}`);
     }
@@ -139,6 +331,20 @@ export class OrderExecutor {
       price: result.executedPrice || price,
       ticket: result.ticket,
     });
+
+    void integrationRegistry.dispatchEvent({
+      type: 'trade.opened',
+      userId: strategy.userId,
+      title: `Posición abierta (${strategy.name})`,
+      message: `${side.toUpperCase()} ${config.quantity} ${config.symbol} @ ${result.executedPrice || price}`,
+      symbol: config.symbol,
+      side,
+      broker: config.broker,
+      price: result.executedPrice || price,
+      quantity: config.quantity,
+      strategyId: strategy.id,
+      timestamp: Date.now(),
+    });
   }
 
   async openSpread(
@@ -151,6 +357,11 @@ export class OrderExecutor {
     const state = states.get(strategy.id);
     if (state?.inPosition) return;
     if (!config.pairSymbol) return;
+    if (this.isLockLost()) {
+      workerLogger.error(`[OrderExecutor] Apertura spread abortada (#${strategy.id}): advisory lock perdido.`);
+      errors.push(`LockLost: apertura spread abortada en ${config.symbol}/${config.pairSymbol}`);
+      return;
+    }
 
     const qty1 = this.roundQty(config.quantity);
     const qty2 = this.roundQty((qty1 * signal.price1) / signal.price2);
@@ -175,43 +386,108 @@ export class OrderExecutor {
     const side1: 'buy' | 'sell' = signal.action === 'buy_spread' ? 'buy' : 'sell';
     const side2: 'buy' | 'sell' = side1 === 'buy' ? 'sell' : 'buy';
 
-    const leg1 = await this.executeLeg(strategy, config, config.symbol, side1, qty1);
+    // VAL-06: Write-Ahead pending para pata 1 antes de enviar al broker
+    const clientOrderId1 = `orion_st${strategy.id}_${config.symbol}_${side1}_${Date.now()}`;
+    const pendingLeg1 = await this.createPendingSpreadLeg(strategy, config, {
+      symbol: config.symbol,
+      side: side1,
+      quantity: qty1,
+      price: signal.price1,
+      raw: { spreadLeg: 'primary', pairSymbol: config.pairSymbol, clientOrderId: clientOrderId1 },
+    });
+
+    const leg1 = await this.executeLeg(strategy, config, config.symbol, side1, qty1, {
+      clientOrderId: clientOrderId1,
+      pendingTradeId: pendingLeg1?.id,
+      notionalUsd: qty1 * signal.price1,
+      skipRiskCheck: true,
+    });
     if (!leg1.success) {
       workerLogger.error(`[Spread] Estrategia #${strategy.id}: falló pata ${config.symbol}: ${leg1.error}`);
+      if (pendingLeg1) {
+        if (leg1.uncertain) {
+          await pendingLeg1
+            .update({ raw: { ...(pendingLeg1.raw || {}), ambiguousNetwork: true, error: leg1.error } })
+            .catch(() => {});
+        } else {
+          await pendingLeg1
+            .update({
+              status: 'failed',
+              closedAt: new Date(),
+              closeReason: (leg1.error || 'spread_leg1_failed').slice(0, 80),
+            })
+            .catch(() => {});
+        }
+      }
       return;
     }
 
-    const leg2 = await this.executeLeg(strategy, config, config.pairSymbol, side2, qty2);
-    if (!leg2.success) {
-      workerLogger.error(
-        `[Spread] Estrategia #${strategy.id}: falló pata ${config.pairSymbol}: ${leg2.error}. Revirtiendo ${config.symbol}.`
-      );
-      await this.closeLeg(strategy, config, {
-        symbol: config.symbol,
-        side: side1,
-        quantity: qty1,
-        ticket: leg1.ticket,
-        price: signal.price1,
-      });
-      return;
-    }
-
-    const tradeId = await this.persistOpenTrade(strategy, config, {
+    const tradeId = await this.finalizeSpreadLeg(pendingLeg1, strategy, config, {
       symbol: config.symbol,
       side: side1,
       quantity: qty1,
       ticket: leg1.ticket,
       price: leg1.executedPrice || signal.price1,
-      raw: { ...(leg1.raw || {}), spreadLeg: 'primary', pairSymbol: config.pairSymbol },
+      raw: { ...(leg1.raw || {}), spreadLeg: 'primary', pairSymbol: config.pairSymbol, clientOrderId: clientOrderId1 },
     });
 
-    const pairTradeId = await this.persistOpenTrade(strategy, config, {
+    // Write-Ahead pending para pata 2
+    const clientOrderId2 = `orion_st${strategy.id}_${config.pairSymbol}_${side2}_${Date.now()}`;
+    const pendingLeg2 = await this.createPendingSpreadLeg(strategy, config, {
+      symbol: config.pairSymbol,
+      side: side2,
+      quantity: qty2,
+      price: signal.price2,
+      raw: { spreadLeg: 'hedge', pairSymbol: config.symbol, clientOrderId: clientOrderId2 },
+    });
+
+    const leg2 = await this.executeLeg(strategy, config, config.pairSymbol, side2, qty2, {
+      clientOrderId: clientOrderId2,
+      pendingTradeId: pendingLeg2?.id,
+      notionalUsd: qty2 * signal.price2,
+      skipRiskCheck: true,
+    });
+    if (!leg2.success) {
+      workerLogger.error(
+        `[Spread] Estrategia #${strategy.id}: falló pata ${config.pairSymbol}: ${leg2.error}. Revirtiendo ${config.symbol}.`
+      );
+      if (pendingLeg2) {
+        if (leg2.uncertain) {
+          await pendingLeg2
+            .update({ raw: { ...(pendingLeg2.raw || {}), ambiguousNetwork: true, error: leg2.error } })
+            .catch(() => {});
+        } else {
+          await pendingLeg2
+            .update({
+              status: 'failed',
+              closedAt: new Date(),
+              closeReason: (leg2.error || 'spread_leg2_failed').slice(0, 80),
+            })
+            .catch(() => {});
+        }
+      }
+      if (!leg2.uncertain) {
+        const reverted = await this.closeLeg(strategy, config, {
+          symbol: config.symbol,
+          side: side1,
+          quantity: qty1,
+          ticket: leg1.ticket,
+          price: signal.price1,
+        });
+        if (reverted.success) {
+          await this.persistClose(tradeId, signal.price1, 'spread_leg2_revert', 0, leg1.ticket);
+        }
+      }
+      return;
+    }
+
+    const pairTradeId = await this.finalizeSpreadLeg(pendingLeg2, strategy, config, {
       symbol: config.pairSymbol,
       side: side2,
       quantity: qty2,
       ticket: leg2.ticket,
       price: leg2.executedPrice || signal.price2,
-      raw: { ...(leg2.raw || {}), spreadLeg: 'hedge', pairSymbol: config.symbol },
+      raw: { ...(leg2.raw || {}), spreadLeg: 'hedge', pairSymbol: config.symbol, clientOrderId: clientOrderId2 },
     });
 
     states.set(strategy.id, {
@@ -245,9 +521,26 @@ export class OrderExecutor {
     config: EngineConfig,
     symbol: string,
     side: 'buy' | 'sell',
-    quantity: number
+    quantity: number,
+    opts?: {
+      clientOrderId?: string;
+      pendingTradeId?: number;
+      notionalUsd?: number;
+      skipRiskCheck?: boolean;
+    }
   ) {
-    const clientOrderId = `orion_st${strategy.id}_${symbol}_${side}_${Date.now()}`;
+    const clientOrderId =
+      opts?.clientOrderId || `orion_st${strategy.id}_${symbol}_${side}_${Date.now()}`;
+    if (this.isLockLost()) {
+      workerLogger.error(`[OrderExecutor] Ejecución de pata abortada (#${strategy.id} ${symbol}): advisory lock perdido.`);
+      return {
+        success: false,
+        broker: config.broker as BrokerId,
+        symbol,
+        side,
+        error: 'Operación abortada: advisory lock de PostgreSQL perdido',
+      };
+    }
     const result = await tradingEngine.execute({
       broker: config.broker as BrokerId,
       symbol,
@@ -256,9 +549,73 @@ export class OrderExecutor {
       userId: strategy.userId,
       brokerAccountId: config.brokerAccountId,
       clientOrderId,
+      pendingTradeId: opts?.pendingTradeId,
+      notionalUsd: opts?.notionalUsd,
+      skipRiskCheck: opts?.skipRiskCheck,
     });
     await recordBrokerResult(result.success, result.error);
     return result;
+  }
+
+  private async createPendingSpreadLeg(
+    strategy: Strategy,
+    config: EngineConfig,
+    leg: {
+      symbol: string;
+      side: 'buy' | 'sell';
+      quantity: number;
+      price: number;
+      raw?: Record<string, unknown> | null;
+    }
+  ): Promise<Trade | null> {
+    try {
+      return await Trade.create({
+        userId: strategy.userId,
+        strategyId: strategy.id,
+        brokerAccountId: config.brokerAccountId ?? null,
+        broker: config.broker,
+        symbol: leg.symbol,
+        side: leg.side,
+        quantity: leg.quantity,
+        ticket: null,
+        status: 'pending',
+        entryPrice: leg.price,
+        openedAt: new Date(),
+        raw: leg.raw || null,
+      });
+    } catch (err: any) {
+      workerLogger.warn(`[OrderExecutor] No se pudo crear spread leg pending: ${err.message}`);
+      return null;
+    }
+  }
+
+  private async finalizeSpreadLeg(
+    pending: Trade | null,
+    strategy: Strategy,
+    config: EngineConfig,
+    leg: {
+      symbol: string;
+      side: 'buy' | 'sell';
+      quantity: number;
+      ticket?: string | number;
+      price: number;
+      raw?: Record<string, unknown> | null;
+    }
+  ): Promise<number | undefined> {
+    if (pending) {
+      try {
+        await pending.update({
+          status: 'open',
+          ticket: leg.ticket != null ? String(leg.ticket) : null,
+          entryPrice: leg.price,
+          raw: leg.raw || null,
+        });
+        return pending.id;
+      } catch (err: any) {
+        workerLogger.error(`[OrderExecutor] No se pudo actualizar spread leg #${pending.id}: ${err.message}`);
+      }
+    }
+    return this.persistOpenTrade(strategy, config, leg);
   }
 
   async persistOpenTrade(
@@ -350,6 +707,20 @@ export class OrderExecutor {
       exit: currentPrice,
       side: state.side,
       ticket: state.ticket,
+    });
+
+    void integrationRegistry.dispatchEvent({
+      type: 'trade.closed',
+      userId: strategy.userId,
+      title: `Posición cerrada (${strategy.name})`,
+      message: `Motivo: ${reason} · Entrada ${state.entryPrice} → Salida ${currentPrice}`,
+      symbol: config.symbol,
+      side: state.side,
+      broker: config.broker,
+      price: currentPrice,
+      pnlPct: Number(pnl),
+      strategyId: strategy.id,
+      timestamp: Date.now(),
     });
   }
 
@@ -445,6 +816,7 @@ export class OrderExecutor {
       ? await tradingEngine.closePosition(broker, leg.ticket, strategy.userId, config.brokerAccountId)
       : null;
 
+    // VAL-02: Las órdenes de cierre/reducción NUNCA deben ser bloqueadas por el motor de riesgo
     if (!result?.success) {
       result = await tradingEngine.execute({
         broker,
@@ -453,6 +825,8 @@ export class OrderExecutor {
         quantity: leg.quantity,
         userId: strategy.userId,
         brokerAccountId: config.brokerAccountId,
+        skipRiskCheck: true,
+        comment: 'orion_close',
       });
     }
 

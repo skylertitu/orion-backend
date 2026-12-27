@@ -1,8 +1,9 @@
-# Orion Backend — API y Worker independientes
-# Uso: docker compose up --build
+# Orion Backend — API, Worker y Watchdog independientes (Staging / Producción)
+# Uso en staging (SIN dinero real por defecto — PAPER_TRADING=true):
+#   docker compose up -d --build
 #
 # Variables: copia .env.example → .env
-# DATABASE_URL puede seguir siendo Neon/Render o un Postgres local.
+# DATABASE_URL / DATABASE_DIRECT_URL deben apuntar a PostgreSQL staging separado de producción.
 
 services:
   api:
@@ -16,16 +17,25 @@ services:
         required: false
     environment:
       NODE_ENV: production
+      ORION_ENV: "${ORION_ENV:-staging}"
       PORT: "3008"
       WORKER_STANDALONE: "true"
+      PAPER_TRADING: "${PAPER_TRADING:-true}"
       MT_ENABLED: "${MT_ENABLED:-false}"
       CCXT_ENABLED: "${CCXT_ENABLED:-true}"
-      LUCY_MODE: "${LUCY_MODE:-off}"
+      LUCY_MODE: "${LUCY_MODE:-local}"
       CORS_ORIGIN: "${CORS_ORIGIN:-http://localhost:3000}"
       APP_URL: "${APP_URL:-http://localhost:3000}"
-      DB_SYNC: "${DB_SYNC:-safe}"
-      ENCRYPTION_KEY: "${ENCRYPTION_KEY:-orion-docker-local-encryption-key-32b}"
+    volumes:
+      - orion_logs:/app/logs
+      - orion_backups:/app/backups
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3008/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
   worker:
     build: .
@@ -36,12 +46,51 @@ services:
         required: false
     environment:
       NODE_ENV: production
+      ORION_ENV: "${ORION_ENV:-staging}"
       WORKER_ENABLED: "true"
       WORKER_CYCLE_SECONDS: "${WORKER_CYCLE_SECONDS:-30}"
+      AUTO_BACKUP_ENABLED: "${AUTO_BACKUP_ENABLED:-true}"
+      AUTO_BACKUP_INTERVAL_HOURS: "${AUTO_BACKUP_INTERVAL_HOURS:-24}"
+      BACKUP_RETENTION_COUNT: "${BACKUP_RETENTION_COUNT:-14}"
+      PAPER_TRADING: "${PAPER_TRADING:-true}"
       MT_ENABLED: "${MT_ENABLED:-false}"
       CCXT_ENABLED: "${CCXT_ENABLED:-true}"
-      LUCY_MODE: "${LUCY_MODE:-off}"
-      ENCRYPTION_KEY: "${ENCRYPTION_KEY:-orion-docker-local-encryption-key-32b}"
+      LUCY_MODE: "${LUCY_MODE:-local}"
+    volumes:
+      - orion_logs:/app/logs
+      - orion_backups:/app/backups
     restart: unless-stopped
     depends_on:
+      api:
+        condition: service_healthy
+
+  watchdog:
+    build: .
+    container_name: orion-watchdog
+    command: ["node", "dist/watchdog.js"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      ORION_ENV: "${ORION_ENV:-staging}"
+      PAPER_TRADING: "${PAPER_TRADING:-true}"
+      API_HEALTH_URL: "http://api:3008/api/health"
+      WATCHDOG_INTERVAL_MS: "${WATCHDOG_INTERVAL_MS:-30000}"
+      WATCHDOG_MAX_SILENCE_MS: "${WATCHDOG_MAX_SILENCE_MS:-120000}"
+    volumes:
+      - orion_logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "const fs=require('fs');const d=JSON.parse(fs.readFileSync('/app/logs/watchdog_heartbeat.json','utf8'));process.exit(Date.now()-new Date(d.ts).getTime()<120000?0:1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 35s
+    depends_on:
       - api
+      - worker
+
+volumes:
+  orion_logs:
+  orion_backups:

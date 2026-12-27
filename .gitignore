@@ -33,3 +33,8 @@ Thumbs.db
 
 # Backups
 backups/
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo

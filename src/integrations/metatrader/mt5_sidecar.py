@@ -4,13 +4,30 @@ Se conecta directamente a la terminal MT5 de Windows usando la librería oficial
 Permite autenticación directa con Login, Contraseña y Servidor (sin EAs en gráficos).
 """
 
+import os
 import sys
 import json
+import hmac
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import MetaTrader5 as mt5
 
-PORT = 5558
+PORT = int(os.environ.get("ORION_MT5_SIDECAR_PORT", "5558"))
+SIDECAR_TOKEN = os.environ.get("ORION_MT5_SIDECAR_TOKEN", "").strip()
+
+
+def _trade_mode_label(mode_code) -> str:
+    if mode_code == mt5.ACCOUNT_TRADE_MODE_DEMO:
+        return "demo"
+    if mode_code == mt5.ACCOUNT_TRADE_MODE_CONTEST:
+        return "contest"
+    return "real"
+
+
+def _is_staging_or_paper() -> bool:
+    stage = os.environ.get("ORION_ENV", "").strip().lower()
+    paper = os.environ.get("PAPER_TRADING", "").strip().lower() == "true"
+    return stage == "staging" or paper
 
 class MT5Manager:
     _instance = None
@@ -24,6 +41,54 @@ class MT5Manager:
         if not mt5.initialize():
             return False, f"Fallo al inicializar terminal MT5: {mt5.last_error()}"
         return True, "Terminal MT5 inicializada"
+
+    def attach_local(self):
+        """
+        Se conecta directamente a la aplicación de MetaTrader 5 ya abierta e iniciada en el PC,
+        sin solicitar ni almacenar contraseña ni credenciales en Orion.
+        """
+        if not mt5.initialize():
+            err_code, err_msg = mt5.last_error()
+            if err_code == -6:
+                return False, (
+                    "MetaTrader 5 está abierto en tu PC, pero no tiene una cuenta válida con sesión iniciada "
+                    "(la cuenta actual falló autorización o expiró). Inicia sesión en tu broker dentro de MetaTrader 5 y vuelve a conectar."
+                )
+            if err_code == -10004:
+                return False, (
+                    "No se pudo enlazar con el proceso de MetaTrader 5 (IPC). "
+                    "Verifica que MetaTrader 5 esté abierto y no ejecutado como Administrador distinto a Orion."
+                )
+            return False, f"No se detectó MetaTrader 5 abierto o autorizado en tu PC ({err_code}: {err_msg})."
+
+        term = mt5.terminal_info()
+        acc = mt5.account_info()
+        if not acc:
+            return False, (
+                "MetaTrader 5 está abierto, pero no detectamos una cuenta activa. "
+                "Inicia sesión en tu cuenta dentro de la app de MetaTrader 5 e intenta de nuevo."
+            )
+
+        self.connected_login = acc.login
+        self.connected_server = acc.server
+        self.is_connected = True
+
+        return True, {
+            "login": acc.login,
+            "server": acc.server,
+            "balance": acc.balance,
+            "equity": acc.equity,
+            "profit": acc.profit,
+            "currency": acc.currency,
+            "leverage": acc.leverage,
+            "name": acc.name,
+            "company": acc.company,
+            "trade_mode": _trade_mode_label(acc.trade_mode),
+            "trade_mode_code": int(acc.trade_mode),
+            "trade_allowed": bool(term.trade_allowed) if term else False,
+            "terminal_connected": bool(term.connected) if term else False,
+            "terminal_path": term.path if term else "",
+        }
 
     def login(self, login: int, password: str = "", server: str = ""):
         # Inicializar MT5 si no lo está
@@ -62,13 +127,17 @@ class MT5Manager:
                 "leverage": info.leverage,
                 "name": info.name,
                 "company": info.company,
-                "trade_mode": "demo" if info.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO else "real"
+                "trade_mode": _trade_mode_label(info.trade_mode),
+                "trade_mode_code": int(info.trade_mode),
             }
 
         return True, acc_data
 
     def get_status(self):
         term = mt5.terminal_info()
+        if term is None:
+            mt5.initialize()
+            term = mt5.terminal_info()
         acc = mt5.account_info()
         connected = bool(term and term.connected and acc)
         return {
@@ -85,27 +154,62 @@ class MT5Manager:
                 "balance": acc.balance,
                 "equity": acc.equity,
                 "currency": acc.currency,
-                "trade_mode": "demo" if acc.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO else "real"
+                "trade_mode": _trade_mode_label(acc.trade_mode),
+                "trade_mode_code": int(acc.trade_mode),
             } if acc else None
         }
 
+    def resolve_symbol(self, symbol: str) -> str:
+        raw = symbol.strip().upper()
+        if mt5.symbol_select(raw, True) and mt5.symbol_info(raw) is not None:
+            return raw
+        # Auto-resolver sufijos comunes de brokers (ej. EURUSDm, EURUSD.a, XAUUSD.i)
+        matches = mt5.symbols_get(f"{raw}*")
+        if matches:
+            for m in matches:
+                if mt5.symbol_select(m.name, True):
+                    return m.name
+        return raw
+
     def get_price(self, symbol: str):
-        symbol = symbol.upper()
-        mt5.symbol_select(symbol, True)
-        tick = mt5.symbol_info_tick(symbol)
+        resolved = self.resolve_symbol(symbol)
+        tick = mt5.symbol_info_tick(resolved)
         if not tick:
-            return None, f"Símbolo {symbol} no disponible en el broker"
+            return None, f"Símbolo {symbol.upper()} no disponible en el broker"
         return {
-            "symbol": symbol,
+            "symbol": resolved,
             "bid": tick.bid,
             "ask": tick.ask,
             "price": (tick.bid + tick.ask) / 2
         }, None
 
+    def _send_with_filling_fallback(self, request: dict):
+        for filling in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN):
+            req = dict(request)
+            req["type_filling"] = filling
+            result = mt5.order_send(req)
+            if result is None:
+                return None
+            if result.retcode == mt5.TRADE_RETCODE_DONE or result.retcode != 10030:
+                return result
+        return result
+
     def execute_order(self, symbol: str, side: str, volume: float, sl: float = 0.0, tp: float = 0.0, comment: str = "Orion", magic: int = 20261029):
-        symbol = symbol.upper()
+        term = mt5.terminal_info()
+        if term is None:
+            mt5.initialize()
+            term = mt5.terminal_info()
+        if term and not term.trade_allowed:
+            return False, "Trading algorítmico desactivado en MetaTrader 5. Activa el botón 'Algo Trading' en la barra superior de MT5."
+
+        if _is_staging_or_paper():
+            acc = mt5.account_info()
+            if acc is None or acc.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                mode_lbl = _trade_mode_label(acc.trade_mode) if acc is not None else "unknown"
+                return False, f"Bloqueo de seguridad staging/paper en sidecar MT5: trade_mode={mode_lbl} no es DEMO."
+
+        symbol = self.resolve_symbol(symbol)
         side = side.lower()
-        mt5.symbol_select(symbol, True)
         tick = mt5.symbol_info_tick(symbol)
         if not tick:
             return False, f"No se pudo obtener precio para {symbol}"
@@ -139,15 +243,9 @@ class MT5Manager:
         if tp > 0:
             request["tp"] = float(tp)
 
-        result = mt5.order_send(request)
+        result = self._send_with_filling_fallback(request)
         if result is None:
             return False, f"Error al enviar orden: {mt5.last_error()}"
-
-        if result.retcode != mt5.TRADE_RETCODE_DONE:
-            # Reintentar con ORDER_FILLING_RETURN si IOC fue rechazado
-            if result.retcode == 10030: # Unsupported filling mode
-                request["type_filling"] = mt5.ORDER_FILLING_RETURN
-                result = mt5.order_send(request)
 
         if result.retcode != mt5.TRADE_RETCODE_DONE:
             return False, f"MT5 rechazó la orden (retcode {result.retcode}): {result.comment}"
@@ -187,6 +285,12 @@ class MT5Manager:
         return res
 
     def close_position(self, ticket: int):
+        if _is_staging_or_paper():
+            acc = mt5.account_info()
+            if acc is None or acc.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                mode_lbl = _trade_mode_label(acc.trade_mode) if acc is not None else "unknown"
+                return False, f"Bloqueo de seguridad staging/paper en sidecar MT5 (cierre): trade_mode={mode_lbl} no es DEMO."
+
         positions = mt5.positions_get(ticket=ticket)
         if not positions:
             return False, f"Posición #{ticket} no encontrada en MT5"
@@ -215,14 +319,9 @@ class MT5Manager:
             "type_filling": mt5.ORDER_FILLING_IOC,
         }
 
-        result = mt5.order_send(request)
+        result = self._send_with_filling_fallback(request)
         if result is None:
             return False, f"Error al cerrar posición: {mt5.last_error()}"
-
-        if result.retcode != mt5.TRADE_RETCODE_DONE:
-            if result.retcode == 10030:
-                request["type_filling"] = mt5.ORDER_FILLING_RETURN
-                result = mt5.order_send(request)
 
         if result.retcode != mt5.TRADE_RETCODE_DONE:
             return False, f"MT5 rechazó el cierre (retcode {result.retcode}): {result.comment}"
@@ -239,20 +338,32 @@ class MT5Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, data: dict):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(json.dumps(data).encode("utf-8"))
 
+    def _authorize(self) -> bool:
+        # VAL-03: Bloquear cualquier petición proveniente de un navegador web (anti-CSRF/DNS rebinding)
+        if self.headers.get("Origin"):
+            self._send(403, {"success": False, "error": "Acceso directo desde navegador prohibido"})
+            return False
+        if not SIDECAR_TOKEN:
+            self._send(503, {"success": False, "error": "ORION_MT5_SIDECAR_TOKEN no configurado"})
+            return False
+        provided = (self.headers.get("X-Orion-Sidecar-Token") or "").strip()
+        if not provided or not hmac.compare_digest(provided, SIDECAR_TOKEN):
+            self._send(401, {"success": False, "error": "Token de sidecar inválido o ausente"})
+            return False
+        return True
+
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        # No se permite CORS desde navegadores
+        self._send(403, {"success": False, "error": "CORS deshabilitado en sidecar MT5"})
 
     def do_GET(self):
+        if not self._authorize():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -278,6 +389,8 @@ class MT5Handler(BaseHTTPRequestHandler):
             self._send(404, {"success": False, "error": "Ruta no encontrada"})
 
     def do_POST(self):
+        if not self._authorize():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         length = int(self.headers.get("Content-Length", 0))
@@ -289,12 +402,23 @@ class MT5Handler(BaseHTTPRequestHandler):
                 self._send(400, {"success": False, "error": f"JSON inválido: {e}"})
                 return
 
-        if path == "/connect":
+        if path == "/attach":
+            ok, res = manager.attach_local()
+            if ok:
+                self._send(200, {"success": True, "data": res, "message": "Enlazado directo con la app MetaTrader 5"})
+            else:
+                self._send(400, {"success": False, "error": res})
+
+        elif path == "/connect":
             login = body.get("login")
             password = body.get("password", "")
             server = body.get("server", "")
             if not login:
-                self._send(400, {"success": False, "error": "Login requerido"})
+                ok, res = manager.attach_local()
+                if ok:
+                    self._send(200, {"success": True, "data": res, "message": "Enlazado directo con la app MetaTrader 5"})
+                else:
+                    self._send(400, {"success": False, "error": res})
                 return
 
             ok, res = manager.login(int(login), password, server)
@@ -325,6 +449,8 @@ class MT5Handler(BaseHTTPRequestHandler):
             self._send(404, {"success": False, "error": "Ruta no encontrada"})
 
     def do_DELETE(self):
+        if not self._authorize():
+            return
         parsed = urlparse(self.path)
         parts = parsed.path.strip("/").split("/")
         # /positions/:ticket

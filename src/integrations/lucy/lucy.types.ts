@@ -1,4 +1,5 @@
-/** PENDIENTE: contrato del futuro SDK/API Lucy. No asumir que el servicio existe. */
+import type { LucyDirectivesConfig } from '../../services/lucyDirectives.service';
+
 export interface LucyConfig {
   apiUrl: string;
   apiKey: string;
@@ -11,6 +12,8 @@ export interface LucyChartRequest {
   data: number[][];
   indicators?: Record<string, unknown>;
   script?: string;
+  prompt?: string;
+  directives?: LucyDirectivesConfig;
 }
 
 export interface LucySignal {
@@ -21,11 +24,36 @@ export interface LucySignal {
   indicators: Record<string, any>;
 }
 
+export interface LucyTechnicalMetrics {
+  price: number;
+  changePct: number;
+  rsi: number | null;
+  emaFast: number | null;
+  emaSlow: number | null;
+  sma: number | null;
+  macd: { macd: number; signal: number; histogram: number } | null;
+  bollinger: { upper: number; middle: number; lower: number } | null;
+  volumeRatio: number | null;
+  suggestedStopLoss: number | null;
+  suggestedTakeProfit: number | null;
+}
+
 export interface LucyAnalysisResult {
   success: boolean;
+  mode?: 'local' | 'remote';
+  symbol?: string;
+  interval?: string;
   signals: LucySignal[];
   patterns: string[];
   support: number;
   resistance: number;
   trend: 'bullish' | 'bearish' | 'neutral';
+  summary?: string;
+  metrics?: LucyTechnicalMetrics;
+  appliedDirectives?: {
+    activeRules: string[];
+    defaultStopLossPct: number;
+    defaultTakeProfitPct: number;
+    minConfidence: number;
+  };
 }

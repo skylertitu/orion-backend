@@ -16,6 +16,9 @@ import { getSystemOverview, toggleSystemModule } from '../controllers/system.con
 import { saveJupiterKey, jupiterStatus } from '../controllers/jupiter.controller';
 import { getRisk, saveRisk, pauseRisk, resumeRisk } from '../controllers/risk.controller';
 import { fulfillPlanRequest, listPlanRequests } from '../controllers/billing.controller';
+import { monitoringService } from '../services/monitoring.service';
+import { summarizeStabilityLog } from '../services/stabilityLog.service';
+import { readWorkerHeartbeat } from '../services/workerLock.service';
 
 const router = Router();
 
@@ -23,6 +26,21 @@ const router = Router();
 router.use(authMiddleware, adminMiddleware, adminLimiter);
 
 router.get('/stats', getAdminStats);
+router.get('/metrics', async (_req, res) => {
+  const workerHeartbeat = await readWorkerHeartbeat().catch(() => null);
+  res.json({ success: true, data: { ...monitoringService.getSnapshot(), workerHeartbeat } });
+});
+router.get('/stability-report', async (_req, res) => {
+  const workerHeartbeat = await readWorkerHeartbeat().catch(() => null);
+  res.json({
+    success: true,
+    data: {
+      stability: summarizeStabilityLog(),
+      monitoring: monitoringService.getSnapshot(),
+      workerHeartbeat,
+    },
+  });
+});
 router.get('/system', getSystemOverview);
 router.patch('/system/:id', toggleSystemModule);
 router.get('/risk', getRisk);
