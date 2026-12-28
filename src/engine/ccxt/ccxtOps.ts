@@ -66,25 +66,27 @@ export function formatCcxtError(err: any): string {
 }
 
 /**
- * Intenta recuperar una orden que pudo haberse ejecutado antes del timeout.
+ * Intenta recuperar una orden existente por clientOrderId en el exchange.
+ * Usado tanto para idempotencia preventiva (antes de reenviar) como para recuperación tras timeout/red.
  * Binance y Bybit no aceptan clientOrderId como ID en fetchOrder — se usa fetchOrders
  * con filtro de clientOrderId en los campos raw de la respuesta.
  */
-async function recoverByClientOrderId(
+export async function recoverByClientOrderId(
   exchange: Exchange,
   symbol: string,
   side: 'buy' | 'sell',
   qty: number,
   clientOrderId: string,
-  brokerId: BrokerId
+  brokerId: BrokerId,
+  flag: 'recoveredAmbiguous' | 'deduplicatedByClientOrderId' = 'recoveredAmbiguous'
 ): Promise<OrderResult | null> {
-  // Intento 1: fetchOrder con clientOrderId (algunos exchanges lo soportan directamente)
-  if (exchange.has && exchange.has['fetchOrder']) {
+  // Intento 1: fetchOrder con clientOrderId (solo si el exchange lo soporta sin exigir numeric orderId)
+  if (brokerId !== 'binance' && exchange.has && exchange.has['fetchOrder']) {
     try {
       const existing = await exchange.fetchOrder(clientOrderId, symbol);
       if (existing && existing.status !== 'canceled' && existing.status !== 'rejected') {
         const res = mapOrderResult(brokerId, existing, side, qty);
-        res.raw = { ...(res.raw || {}), recoveredAmbiguous: true };
+        res.raw = { ...(res.raw || {}), [flag]: true };
         return res;
       }
     } catch {
@@ -95,7 +97,7 @@ async function recoverByClientOrderId(
   // Intento 2: fetchOrders recientes y buscar por clientOrderId en campo clientOrderId o info.clientOrderId
   if (exchange.has && exchange.has['fetchOrders']) {
     try {
-      const orders = await exchange.fetchOrders(symbol, undefined, 20);
+      const orders = await exchange.fetchOrders(symbol, undefined, 50);
       const match = orders.find(
         (o) =>
           o.clientOrderId === clientOrderId ||
@@ -104,7 +106,7 @@ async function recoverByClientOrderId(
       );
       if (match && match.status !== 'canceled' && match.status !== 'rejected') {
         const res = mapOrderResult(brokerId, match, side, qty);
-        res.raw = { ...(res.raw || {}), recoveredAmbiguous: true };
+        res.raw = { ...(res.raw || {}), [flag]: true };
         return res;
       }
     } catch {
@@ -115,6 +117,236 @@ async function recoverByClientOrderId(
   return null;
 }
 
+function toPricePrecision(exchange: Exchange, symbol: string, value: number): number {
+  if (typeof exchange.priceToPrecision === 'function') {
+    try {
+      const formatted = Number(exchange.priceToPrecision(symbol, value));
+      if (Number.isFinite(formatted) && formatted > 0) return formatted;
+    } catch {
+      /* fallback */
+    }
+  }
+  return Number(value.toFixed(8));
+}
+
+function toAmountPrecision(exchange: Exchange, symbol: string, value: number): number {
+  if (typeof exchange.amountToPrecision === 'function') {
+    try {
+      const formatted = Number(exchange.amountToPrecision(symbol, value));
+      if (Number.isFinite(formatted) && formatted > 0) return formatted;
+    } catch {
+      /* fallback */
+    }
+  }
+  return value;
+}
+
+export interface ProtectiveOrderStatus {
+  placed: boolean;
+  ticket?: string;
+  orderListId?: string;
+  type?: string;
+  verifiedOnExchange?: boolean;
+  error?: string;
+}
+
+async function placeSpotProtectiveOrders(
+  exchange: Exchange,
+  brokerId: BrokerId,
+  symbol: string,
+  closeSide: 'buy' | 'sell',
+  qty: number,
+  sl?: number,
+  tp?: number
+): Promise<Record<string, ProtectiveOrderStatus>> {
+  const hasSl = sl != null && Number.isFinite(sl) && sl > 0;
+  const hasTp = tp != null && Number.isFinite(tp) && tp > 0;
+  const protectiveOrders: Record<string, ProtectiveOrderStatus> = {};
+  if (!hasSl && !hasTp) return protectiveOrders;
+
+  const preciseQty = toAmountPrecision(exchange, symbol, qty);
+  const marketId = exchange.markets?.[symbol]?.id || compactFromCcxt(symbol);
+
+  // F4-BUG-02: En Binance Spot, cuando existen SL y TP simultáneos sobre el mismo saldo,
+  // se debe usar orden OCO (POST /api/v3/orderList/oco) para no bloquear el balance con la primera pata.
+  if (
+    brokerId === 'binance' &&
+    hasSl &&
+    hasTp &&
+    typeof (exchange as any).privatePostOrderListOco === 'function'
+  ) {
+    try {
+      const slStop = toPricePrecision(exchange, symbol, sl!);
+      const tpPrice = toPricePrecision(exchange, symbol, tp!);
+      const ocoParams: Record<string, unknown> =
+        closeSide === 'sell'
+          ? {
+              symbol: marketId,
+              side: 'SELL',
+              quantity: String(preciseQty),
+              aboveType: 'LIMIT_MAKER',
+              abovePrice: String(tpPrice),
+              belowType: 'STOP_LOSS_LIMIT',
+              belowStopPrice: String(slStop),
+              belowPrice: String(toPricePrecision(exchange, symbol, sl! * 0.998)),
+              belowTimeInForce: 'GTC',
+            }
+          : {
+              symbol: marketId,
+              side: 'BUY',
+              quantity: String(preciseQty),
+              aboveType: 'STOP_LOSS_LIMIT',
+              aboveStopPrice: String(slStop),
+              abovePrice: String(toPricePrecision(exchange, symbol, sl! * 1.002)),
+              aboveTimeInForce: 'GTC',
+              belowType: 'LIMIT_MAKER',
+              belowPrice: String(tpPrice),
+            };
+
+      const ocoRes = await (exchange as any).privatePostOrderListOco(ocoParams);
+      const orderListId = ocoRes?.orderListId != null ? String(ocoRes.orderListId) : undefined;
+      const reports = Array.isArray(ocoRes?.orderReports) ? ocoRes.orderReports : [];
+      const slReport = reports.find((r: any) => String(r?.type || '').toUpperCase().includes('STOP_LOSS'));
+      const tpReport = reports.find((r: any) => String(r?.type || '').toUpperCase().includes('LIMIT_MAKER'));
+
+      // Confirmar en el exchange que ambas patas OCO siguen abiertas
+      let verifiedSl = false;
+      let verifiedTp = false;
+      if (exchange.has?.['fetchOpenOrders']) {
+        try {
+          const openOrders = await exchange.fetchOpenOrders(symbol);
+          const openIds = new Set(openOrders.map((o) => String(o.id)));
+          verifiedSl = slReport?.orderId ? openIds.has(String(slReport.orderId)) : false;
+          verifiedTp = tpReport?.orderId ? openIds.has(String(tpReport.orderId)) : false;
+        } catch {
+          /* best effort verification */
+        }
+      }
+
+      protectiveOrders.oco = {
+        placed: true,
+        orderListId,
+        type: 'OCO',
+        verifiedOnExchange: verifiedSl && verifiedTp,
+      };
+      protectiveOrders.sl = {
+        placed: true,
+        ticket: slReport?.orderId ? String(slReport.orderId) : undefined,
+        orderListId,
+        type: 'STOP_LOSS_LIMIT',
+        verifiedOnExchange: verifiedSl,
+      };
+      protectiveOrders.tp = {
+        placed: true,
+        ticket: tpReport?.orderId ? String(tpReport.orderId) : undefined,
+        orderListId,
+        type: 'LIMIT_MAKER',
+        verifiedOnExchange: verifiedTp,
+      };
+      return protectiveOrders;
+    } catch (ocoErr: any) {
+      protectiveOrders.oco = {
+        placed: false,
+        type: 'OCO',
+        verifiedOnExchange: false,
+        error: ocoErr?.message || 'Error al colocar orden OCO en Binance Spot',
+      };
+      // Si OCO falló, intentar al menos proteger con SL individual (prioridad riesgo)
+    }
+  }
+
+  if (hasSl) {
+    try {
+      const slStop = toPricePrecision(exchange, symbol, sl!);
+      const slLimit = toPricePrecision(
+        exchange,
+        symbol,
+        closeSide === 'sell' ? sl! * 0.998 : sl! * 1.002
+      );
+      const slOrder = await exchange.createOrder(
+        symbol,
+        brokerId === 'binance' ? 'STOP_LOSS_LIMIT' : 'limit',
+        closeSide,
+        preciseQty,
+        slLimit,
+        {
+          stopPrice: slStop,
+          timeInForce: 'GTC',
+        }
+      );
+      let verified = false;
+      if (slOrder?.id && exchange.has?.['fetchOpenOrders']) {
+        try {
+          const openOrders = await exchange.fetchOpenOrders(symbol);
+          verified = openOrders.some((o) => String(o.id) === String(slOrder.id));
+        } catch {
+          /* best effort */
+        }
+      }
+      protectiveOrders.sl = {
+        placed: true,
+        ticket: slOrder?.id ? String(slOrder.id) : undefined,
+        type: 'STOP_LOSS_LIMIT',
+        verifiedOnExchange: verified,
+      };
+    } catch (slErr: any) {
+      protectiveOrders.sl = {
+        placed: false,
+        verifiedOnExchange: false,
+        error: slErr?.message || 'SL nativo no soportado',
+      };
+    }
+  }
+
+  if (hasTp && !protectiveOrders.sl?.placed) {
+    // TP individual en Spot: usar TAKE_PROFIT_LIMIT (evita "Stop price would trigger immediately")
+    try {
+      const tpStop = toPricePrecision(exchange, symbol, tp!);
+      const tpLimit = toPricePrecision(exchange, symbol, tp!);
+      const tpOrder = await exchange.createOrder(
+        symbol,
+        brokerId === 'binance' ? 'TAKE_PROFIT_LIMIT' : 'limit',
+        closeSide,
+        preciseQty,
+        tpLimit,
+        {
+          stopPrice: tpStop,
+          timeInForce: 'GTC',
+        }
+      );
+      let verified = false;
+      if (tpOrder?.id && exchange.has?.['fetchOpenOrders']) {
+        try {
+          const openOrders = await exchange.fetchOpenOrders(symbol);
+          verified = openOrders.some((o) => String(o.id) === String(tpOrder.id));
+        } catch {
+          /* best effort */
+        }
+      }
+      protectiveOrders.tp = {
+        placed: true,
+        ticket: tpOrder?.id ? String(tpOrder.id) : undefined,
+        type: 'TAKE_PROFIT_LIMIT',
+        verifiedOnExchange: verified,
+      };
+    } catch (tpErr: any) {
+      protectiveOrders.tp = {
+        placed: false,
+        verifiedOnExchange: false,
+        error: tpErr?.message || 'TP nativo no soportado',
+      };
+    }
+  } else if (hasTp && protectiveOrders.sl?.placed && !protectiveOrders.tp) {
+    protectiveOrders.tp = {
+      placed: false,
+      verifiedOnExchange: false,
+      error: 'OCO falló y el balance Spot quedó reservado por la orden SL protectora.',
+    };
+  }
+
+  return protectiveOrders;
+}
+
 export async function ccxtMarketOrder(
   exchange: Exchange,
   brokerId: BrokerId,
@@ -123,6 +355,7 @@ export async function ccxtMarketOrder(
   let qty = order.quantity ?? order.lot ?? 0;
   const symbol = toCcxtSymbol(order.symbol, marketTypeOf(exchange));
   const side = sideOf(order.side);
+  const orderType: 'market' | 'limit' = order.orderType === 'limit' ? 'limit' : 'market';
 
   // Cargar mercados si no están disponibles para acceder a filtros de precisión y mínimos
   if (!exchange.markets || Object.keys(exchange.markets).length === 0) {
@@ -136,16 +369,7 @@ export async function ccxtMarketOrder(
   // Ajustar cantidad a la precisión soportada por el exchange (evita errores LOT_SIZE / stepSize)
   if (exchange.markets && exchange.markets[symbol]) {
     const market = exchange.markets[symbol];
-    if (typeof exchange.amountToPrecision === 'function') {
-      try {
-        const precisionQty = Number(exchange.amountToPrecision(symbol, qty));
-        if (Number.isFinite(precisionQty) && precisionQty > 0) {
-          qty = precisionQty;
-        }
-      } catch {
-        /* fallback al qty original */
-      }
-    }
+    qty = toAmountPrecision(exchange, symbol, qty);
     // Validar cantidad mínima
     if (market.limits?.amount?.min != null && qty < market.limits.amount.min) {
       return {
@@ -158,6 +382,33 @@ export async function ccxtMarketOrder(
     }
   }
 
+  if (orderType === 'limit' && (!order.limitPrice || !Number.isFinite(order.limitPrice) || order.limitPrice <= 0)) {
+    return {
+      success: false,
+      broker: brokerId,
+      symbol: order.symbol,
+      side,
+      error: 'limitPrice válido requerido para órdenes limit.',
+    };
+  }
+
+  // F4-BUG-03: Idempotencia preventiva a nivel de adaptador.
+  // Binance Spot permite reutilizar clientOrderId tras FILLED; consultar antes de reenviar.
+  if (order.clientOrderId) {
+    const existing = await recoverByClientOrderId(
+      exchange,
+      symbol,
+      side,
+      qty,
+      order.clientOrderId,
+      brokerId,
+      'deduplicatedByClientOrderId'
+    );
+    if (existing) {
+      return existing;
+    }
+  }
+
   const params: Record<string, unknown> = {};
   if (order.clientOrderId) {
     params.clientOrderId = order.clientOrderId;
@@ -165,79 +416,114 @@ export async function ccxtMarketOrder(
       params.newClientOrderId = order.clientOrderId;
     }
   }
+  if (orderType === 'limit') {
+    params.timeInForce = 'GTC';
+  }
+
+  const limitPriceFormatted =
+    orderType === 'limit' ? toPricePrecision(exchange, symbol, order.limitPrice!) : undefined;
 
   try {
-    const created = await exchange.createOrder(symbol, 'market', side, qty, undefined, params);
+    const created = await exchange.createOrder(
+      symbol,
+      orderType,
+      side,
+      qty,
+      limitPriceFormatted,
+      params
+    );
     const mapped = mapOrderResult(brokerId, created, side, qty);
 
-    // VAL-06: Intentar colocar órdenes protectoras SL/TP nativas en Binance/Bybit (best-effort sin romper la entrada)
+    // VAL-06 / F4-BUG-02: Colocar órdenes protectoras SL/TP nativas solo tras entradas market
     const hasSl = order.sl != null && Number.isFinite(order.sl) && order.sl > 0;
     const hasTp = order.tp != null && Number.isFinite(order.tp) && order.tp > 0;
-    if (hasSl || hasTp) {
+    if (orderType === 'market' && (hasSl || hasTp)) {
       const closeSide: 'buy' | 'sell' = side === 'buy' ? 'sell' : 'buy';
       const isSwap = marketTypeOf(exchange) === 'swap';
       const filledQty = mapped.quantity || qty;
-      const protectiveOrders: Record<string, { placed: boolean; ticket?: string; error?: string }> = {};
 
-      if (hasSl) {
-        try {
-          const slOrder = await exchange.createOrder(
-            symbol,
-            isSwap ? 'market' : 'limit',
-            closeSide,
-            filledQty,
-            isSwap ? undefined : order.sl,
-            {
+      if (isSwap) {
+        const protectiveOrders: Record<string, ProtectiveOrderStatus> = {};
+        if (hasSl) {
+          try {
+            const slOrder = await exchange.createOrder(symbol, 'market', closeSide, filledQty, undefined, {
               stopPrice: order.sl,
               stopLossPrice: order.sl,
-              ...(isSwap ? { reduceOnly: true } : {}),
-            }
-          );
-          protectiveOrders.sl = { placed: true, ticket: slOrder?.id ? String(slOrder.id) : undefined };
-        } catch (slErr: any) {
-          protectiveOrders.sl = { placed: false, error: slErr?.message || 'SL nativo no soportado' };
+              reduceOnly: true,
+            });
+            protectiveOrders.sl = {
+              placed: true,
+              ticket: slOrder?.id ? String(slOrder.id) : undefined,
+              verifiedOnExchange: true,
+            };
+          } catch (slErr: any) {
+            protectiveOrders.sl = {
+              placed: false,
+              verifiedOnExchange: false,
+              error: slErr?.message || 'SL nativo no soportado',
+            };
+          }
         }
-      }
-
-      if (hasTp) {
-        try {
-          const tpOrder = await exchange.createOrder(
-            symbol,
-            isSwap ? 'market' : 'limit',
-            closeSide,
-            filledQty,
-            isSwap ? undefined : order.tp,
-            {
+        if (hasTp) {
+          try {
+            const tpOrder = await exchange.createOrder(symbol, 'market', closeSide, filledQty, undefined, {
               stopPrice: order.tp,
               takeProfitPrice: order.tp,
-              ...(isSwap ? { reduceOnly: true } : {}),
-            }
-          );
-          protectiveOrders.tp = { placed: true, ticket: tpOrder?.id ? String(tpOrder.id) : undefined };
-        } catch (tpErr: any) {
-          protectiveOrders.tp = { placed: false, error: tpErr?.message || 'TP nativo no soportado' };
+              reduceOnly: true,
+            });
+            protectiveOrders.tp = {
+              placed: true,
+              ticket: tpOrder?.id ? String(tpOrder.id) : undefined,
+              verifiedOnExchange: true,
+            };
+          } catch (tpErr: any) {
+            protectiveOrders.tp = {
+              placed: false,
+              verifiedOnExchange: false,
+              error: tpErr?.message || 'TP nativo no soportado',
+            };
+          }
         }
+        mapped.raw = { ...(mapped.raw || {}), protectiveOrders };
+      } else {
+        const protectiveOrders = await placeSpotProtectiveOrders(
+          exchange,
+          brokerId,
+          symbol,
+          closeSide,
+          filledQty,
+          order.sl,
+          order.tp
+        );
+        mapped.raw = { ...(mapped.raw || {}), protectiveOrders };
       }
-
-      mapped.raw = { ...(mapped.raw || {}), protectiveOrders };
     }
 
     return mapped;
   } catch (err: any) {
     // Si la llamada falló por timeout/red ambiguo y tenemos clientOrderId, intentar recuperar
-    // usando fetchOrders con filtro (fetchOrder(clientOrderId) no funciona en Binance/Bybit
-    // porque esperan orderId numérico, no clientOrderId).
+    // antes de declarar error (nunca reenviar a ciegas).
     if (order.clientOrderId && isAmbiguousNetworkError(err)) {
       try {
-        const recovered = await recoverByClientOrderId(exchange, symbol, side, qty, order.clientOrderId, brokerId);
+        const recovered = await recoverByClientOrderId(
+          exchange,
+          symbol,
+          side,
+          qty,
+          order.clientOrderId,
+          brokerId,
+          'recoveredAmbiguous'
+        );
         if (recovered) return recovered;
       } catch {
-        // No se pudo recuperar — devolver el error original
+        // No se pudo recuperar — devolver error incierto
       }
     }
 
+    const ambiguous = isAmbiguousNetworkError(err);
     return {
       success: false,
+      uncertain: ambiguous || undefined,
       broker: brokerId,
       symbol: order.symbol,
       side,
@@ -290,10 +576,33 @@ export async function ccxtListPositions(
   }));
 }
 
+export async function ccxtCancelOpenOrdersForSymbol(
+  exchange: Exchange,
+  compactSymbol: string
+): Promise<{ cancelledIds: string[]; remainingOpen: number }> {
+  const symbol = toCcxtSymbol(compactSymbol, marketTypeOf(exchange));
+  const cancelledIds: string[] = [];
+  if (!exchange.has?.['fetchOpenOrders'] || !exchange.has?.['cancelOrder']) {
+    return { cancelledIds, remainingOpen: 0 };
+  }
+  const open = await exchange.fetchOpenOrders(symbol);
+  for (const o of open) {
+    try {
+      await exchange.cancelOrder(String(o.id), symbol);
+      cancelledIds.push(String(o.id));
+    } catch {
+      // Puede haber sido cancelada en cascada por OCO cuando se canceló la otra pata
+    }
+  }
+  const remaining = await exchange.fetchOpenOrders(symbol).catch(() => []);
+  return { cancelledIds, remainingOpen: remaining.length };
+}
+
 export async function ccxtClosePosition(
   exchange: Exchange,
   brokerId: BrokerId,
-  ticket: string | number
+  ticket: string | number,
+  symbolHint?: string
 ): Promise<OrderResult> {
   const type = marketTypeOf(exchange);
   const id = String(ticket);
@@ -330,8 +639,71 @@ export async function ccxtClosePosition(
     };
   }
 
-  const cancelled = (await exchange.cancelOrder(id)) as Order;
-  return mapOrderResult(brokerId, cancelled, sideOf(String(cancelled.side || 'sell')), Number(cancelled.amount || 0));
+  // F4-BUG-01: Resolver el símbolo y verificar pertenencia a la cuenta antes de cancelar
+  let resolvedSymbol = symbolHint ? toCcxtSymbol(symbolHint, 'spot') : '';
+  let matchedOrder: Order | undefined;
+  if (exchange.has?.['fetchOpenOrders']) {
+    try {
+      const openOrders = resolvedSymbol
+        ? await exchange.fetchOpenOrders(resolvedSymbol)
+        : await exchange.fetchOpenOrders();
+      matchedOrder = openOrders.find((o) => String(o.id) === id);
+      if (matchedOrder?.symbol) {
+        resolvedSymbol = String(matchedOrder.symbol);
+      } else if (!resolvedSymbol) {
+        return {
+          success: false,
+          broker: brokerId,
+          ticket,
+          symbol: '',
+          side: 'sell',
+          error: `Orden #${id} no encontrada entre las órdenes abiertas de esta cuenta.`,
+        };
+      }
+    } catch (err: any) {
+      if (!resolvedSymbol) {
+        return {
+          success: false,
+          broker: brokerId,
+          ticket,
+          symbol: '',
+          side: 'sell',
+          error: `No se pudo resolver el símbolo de la orden #${id}: ${err?.message || err}`,
+        };
+      }
+    }
+  }
+
+  const cancelled = (await exchange.cancelOrder(id, resolvedSymbol || undefined)) as Order;
+
+  // Confirmar estado final consultando al exchange
+  let confirmedStatus = String(cancelled?.status || '').toLowerCase();
+  let verifiedOnExchange = confirmedStatus === 'canceled' || confirmedStatus === 'cancelled';
+  if (exchange.has?.['fetchOrder'] && resolvedSymbol) {
+    try {
+      const latest = await exchange.fetchOrder(id, resolvedSymbol);
+      confirmedStatus = String(latest?.status || confirmedStatus).toLowerCase();
+      verifiedOnExchange = confirmedStatus === 'canceled' || confirmedStatus === 'cancelled';
+    } catch {
+      /* mantener estado devuelto por cancelOrder */
+    }
+  }
+
+  const mapped = mapOrderResult(
+    brokerId,
+    cancelled,
+    sideOf(String(cancelled?.side || matchedOrder?.side || 'sell')),
+    Number(cancelled?.amount || matchedOrder?.amount || 0)
+  );
+  if (!mapped.symbol && resolvedSymbol) {
+    mapped.symbol = compactFromCcxt(resolvedSymbol);
+  }
+  mapped.raw = {
+    ...(mapped.raw || {}),
+    confirmedStatus,
+    verifiedOnExchange,
+  };
+  return mapped;
 }
 
 export async function ccxtFetchOhlcv(

@@ -238,21 +238,25 @@ describe('Broker Integration & Resilience (Binance, Bybit & MT5)', () => {
         createOrder: jest.fn().mockRejectedValue(timeoutErr),
         // fetchOrder con clientOrderId devuelve error (comportamiento real de Binance/Bybit)
         fetchOrder: jest.fn().mockRejectedValue(new Error('Order not found by clientOrderId')),
-        // fetchOrders devuelve órdenes recientes con el clientOrderId en info
-        fetchOrders: jest.fn().mockResolvedValue([
-          {
-            id: 'ORDER-MATCHED-ON-EXCHANGE-999',
-            symbol: 'BTC/USDT',
-            status: 'closed',
-            side: 'buy',
-            amount: 0.05,
-            filled: 0.05,
-            price: 65100,
-            average: 65100,
-            clientOrderId: 'orion_ambiguous_123',
-            info: { origClientOrderId: 'orion_ambiguous_123' },
-          },
-        ]),
+        // Primera consulta preventiva (antes de enviar): orden aún no existe en el exchange.
+        // Segunda consulta (tras timeout): orden sí llegó al exchange y se recupera.
+        fetchOrders: jest
+          .fn()
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([
+            {
+              id: 'ORDER-MATCHED-ON-EXCHANGE-999',
+              symbol: 'BTC/USDT',
+              status: 'closed',
+              side: 'buy',
+              amount: 0.05,
+              filled: 0.05,
+              price: 65100,
+              average: 65100,
+              clientOrderId: 'orion_ambiguous_123',
+              info: { origClientOrderId: 'orion_ambiguous_123' },
+            },
+          ]),
       };
 
       const result = await ccxtMarketOrder(mockExchange, 'binance', {

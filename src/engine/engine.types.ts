@@ -17,6 +17,10 @@ export interface UnifiedOrder {
   broker: BrokerId;
   symbol: string;
   side: OrderSide;
+  /** Tipo de orden: market por defecto; limit requiere limitPrice */
+  orderType?: 'market' | 'limit';
+  /** Precio límite (obligatorio cuando orderType === 'limit') */
+  limitPrice?: number;
   quantity?: number;
   lot?: number;
   sl?: number;

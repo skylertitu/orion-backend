@@ -375,9 +375,9 @@ describe('Etapa 2.1 — Validación Específica de Correcciones VAL-01 a VAL-06'
     expect(res.success).toBe(true);
     expect(res.ticket).toBe('ENTRY-1');
     expect(createOrder).toHaveBeenCalledTimes(3);
-    expect(res.raw?.protectiveOrders).toEqual({
-      sl: { placed: true, ticket: 'SL-1' },
-      tp: { placed: true, ticket: 'TP-1' },
+    expect(res.raw?.protectiveOrders).toMatchObject({
+      sl: { placed: true, ticket: 'SL-1', verifiedOnExchange: true },
+      tp: { placed: true, ticket: 'TP-1', verifiedOnExchange: true },
     });
   });
 });

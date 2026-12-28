@@ -11,6 +11,7 @@ import { createCcxtExchange } from '../ccxt/ccxtFactory';
 import { isPaperTradingForced } from '../executionMode';
 import { getOrionStage } from '../../config/environmentGuard';
 import {
+  ccxtCancelOpenOrdersForSymbol,
   ccxtClosePosition,
   ccxtFetchPrice,
   ccxtListPositions,
@@ -164,13 +165,78 @@ export class BinanceAdapter implements IBrokerAdapter {
     return null;
   }
 
-  async closePosition(ticket: string | number): Promise<OrderResult> {
+  async cancelOpenOrders(symbol: string): Promise<{
+    success: boolean;
+    cancelledIds: string[];
+    remainingOpen: number;
+    error?: string;
+  }> {
+    const stagingBlock = this.assertSafeStagingExecution();
+    if (stagingBlock) {
+      return { success: false, cancelledIds: [], remainingOpen: -1, error: stagingBlock };
+    }
+    if (!this.apiKey || !this.apiSecret) {
+      return {
+        success: false,
+        cancelledIds: [],
+        remainingOpen: -1,
+        error: 'Sin credenciales Binance para cancelar órdenes abiertas',
+      };
+    }
+
+    if (isCcxtEnabled()) {
+      try {
+        const res = await ccxtCancelOpenOrdersForSymbol(this.getExchange(), symbol);
+        return { success: res.remainingOpen === 0, ...res };
+      } catch (err: any) {
+        return {
+          success: false,
+          cancelledIds: [],
+          remainingOpen: -1,
+          error: err?.message || 'Error cancelando órdenes abiertas en Binance (CCXT)',
+        };
+      }
+    }
+
+    try {
+      const normalized = symbol.toUpperCase();
+      const timestamp = Date.now();
+      const query = `symbol=${normalized}&timestamp=${timestamp}`;
+      const signature = await this._sign(query);
+      const res = await fetch(`${this.baseUrl}/api/v3/openOrders?${query}&signature=${signature}`, {
+        method: 'DELETE',
+        headers: { 'X-MBX-APIKEY': this.apiKey },
+      });
+      const data = (await res.json()) as any;
+      if (!res.ok) {
+        return {
+          success: false,
+          cancelledIds: [],
+          remainingOpen: -1,
+          error: this.formatBinanceError(data, res.status),
+        };
+      }
+      const cancelledIds = Array.isArray(data)
+        ? data.map((o: any) => String(o.orderId || o.orderListId || '')).filter(Boolean)
+        : [];
+      return { success: true, cancelledIds, remainingOpen: 0 };
+    } catch (err: any) {
+      return {
+        success: false,
+        cancelledIds: [],
+        remainingOpen: -1,
+        error: err?.message || 'Error cancelando órdenes abiertas en Binance',
+      };
+    }
+  }
+
+  async closePosition(ticket: string | number, symbolHint?: string): Promise<OrderResult> {
     if (String(ticket).startsWith('SIMULATED-')) {
       return {
         success: true,
         broker: this.brokerId,
         ticket,
-        symbol: '',
+        symbol: symbolHint || '',
         side: 'sell',
         raw: { mode: 'paper_trading' },
       };
@@ -182,7 +248,7 @@ export class BinanceAdapter implements IBrokerAdapter {
         success: false,
         broker: this.brokerId,
         ticket,
-        symbol: '',
+        symbol: symbolHint || '',
         side: 'sell',
         error: stagingBlock,
       };
@@ -193,7 +259,7 @@ export class BinanceAdapter implements IBrokerAdapter {
         success: false,
         broker: this.brokerId,
         ticket,
-        symbol: '',
+        symbol: symbolHint || '',
         side: 'sell',
         error: 'Sin credenciales Binance para cerrar la posición',
       };
@@ -201,13 +267,13 @@ export class BinanceAdapter implements IBrokerAdapter {
 
     if (isCcxtEnabled()) {
       try {
-        return await ccxtClosePosition(this.getExchange(), this.brokerId, ticket);
+        return await ccxtClosePosition(this.getExchange(), this.brokerId, ticket, symbolHint);
       } catch (err: any) {
         return {
           success: false,
           broker: this.brokerId,
           ticket,
-          symbol: '',
+          symbol: symbolHint || '',
           side: 'sell',
           error: err.message || 'Error al cerrar en Binance (CCXT)',
         };
@@ -215,8 +281,26 @@ export class BinanceAdapter implements IBrokerAdapter {
     }
 
     try {
+      // F4-BUG-01: Resolver símbolo desde órdenes abiertas si no se proporcionó
+      let resolvedSymbol = symbolHint ? symbolHint.toUpperCase() : '';
+      if (!resolvedSymbol) {
+        const open = await this.getPositions();
+        const found = open.find((o) => String(o.ticket) === String(ticket));
+        if (!found) {
+          return {
+            success: false,
+            broker: this.brokerId,
+            ticket,
+            symbol: '',
+            side: 'sell',
+            error: `Orden #${ticket} no encontrada entre las órdenes abiertas de esta cuenta.`,
+          };
+        }
+        resolvedSymbol = found.symbol.toUpperCase();
+      }
+
       const timestamp = Date.now();
-      const query = `orderId=${ticket}&timestamp=${timestamp}`;
+      const query = `symbol=${resolvedSymbol}&orderId=${ticket}&timestamp=${timestamp}`;
       const signature = await this._sign(query);
       const res = await fetch(`${this.baseUrl}/api/v3/order?${query}&signature=${signature}`, {
         method: 'DELETE',
@@ -228,16 +312,20 @@ export class BinanceAdapter implements IBrokerAdapter {
           success: true,
           broker: this.brokerId,
           ticket,
-          symbol: data.symbol || '',
+          symbol: data.symbol || resolvedSymbol,
           side: (data.side || 'sell').toLowerCase() as 'buy' | 'sell',
-          raw: data,
+          raw: {
+            ...data,
+            confirmedStatus: String(data.status || '').toLowerCase(),
+            verifiedOnExchange: String(data.status || '').toUpperCase() === 'CANCELED',
+          },
         };
       }
       return {
         success: false,
         broker: this.brokerId,
         ticket,
-        symbol: data.symbol || '',
+        symbol: data.symbol || resolvedSymbol,
         side: 'sell',
         error: data.msg || 'Binance spot no cierra por ticket; se enviará orden de sentido contrario',
         raw: data,
@@ -247,7 +335,7 @@ export class BinanceAdapter implements IBrokerAdapter {
         success: false,
         broker: this.brokerId,
         ticket,
-        symbol: '',
+        symbol: symbolHint || '',
         side: 'sell',
         error: err.message || 'Error al cerrar en Binance',
       };
@@ -301,10 +389,23 @@ export class BinanceAdapter implements IBrokerAdapter {
       return ccxtMarketOrder(this.getExchange(), this.brokerId, order);
     }
 
+    // F4-BUG-03: Idempotencia preventiva también en la ruta HTTP legacy
+    if (order.clientOrderId) {
+      const existing = await this.queryOrderByClientOrderId(symbol, order.clientOrderId);
+      if (existing) {
+        existing.raw = { ...(existing.raw || {}), deduplicatedByClientOrderId: true };
+        return existing;
+      }
+    }
+
     try {
       const timestamp = Date.now();
       const clientOrderPart = order.clientOrderId ? `&newClientOrderId=${encodeURIComponent(order.clientOrderId)}` : '';
-      const query = `symbol=${symbol}&side=${side}&type=MARKET&quantity=${quantity}${clientOrderPart}&timestamp=${timestamp}`;
+      const isLimit = order.orderType === 'limit' && order.limitPrice != null && order.limitPrice > 0;
+      const typePart = isLimit
+        ? `type=LIMIT&timeInForce=GTC&price=${order.limitPrice}`
+        : 'type=MARKET';
+      const query = `symbol=${symbol}&side=${side}&${typePart}&quantity=${quantity}${clientOrderPart}&timestamp=${timestamp}`;
       const signature = await this._sign(query);
       const res = await fetch(`${this.baseUrl}/api/v3/order?${query}&signature=${signature}`, {
         method: 'POST',
