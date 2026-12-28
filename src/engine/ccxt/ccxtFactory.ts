@@ -36,7 +36,10 @@ export function createCcxtExchange(broker: CcxtBrokerId, options: CcxtExchangeOp
     secret: secret || undefined,
     enableRateLimit: true,
     timeout: 12_000,
-    options: { defaultType },
+    options: {
+      defaultType,
+      ...(broker === 'binance' ? { warnOnFetchOpenOrdersWithoutSymbol: false } : {}),
+    },
   };
 
   let exchange: Exchange;
