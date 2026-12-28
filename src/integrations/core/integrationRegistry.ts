@@ -2,6 +2,10 @@ import IntegrationSecret from '../../models/IntegrationSecret';
 import { decryptSecret, encryptSecret, isEncryptedPayload } from '../../utils/crypto';
 import { logger } from '../../utils/logger';
 import {
+  buildTradingEventWebhookPayload,
+  sendDiscordWebhookPayload,
+} from '../../services/discordNotifier';
+import {
   ALL_INTEGRATION_EVENTS,
   IntegrationDeliveryResult,
   IntegrationEvent,
@@ -183,6 +187,13 @@ export class IntegrationRegistry {
    */
   async dispatchEvent(event: IntegrationEvent): Promise<IntegrationDeliveryResult[]> {
     const results: IntegrationDeliveryResult[] = [];
+
+    // Enviar también tarjetas limpias de trading/señales al webhook de Discord configurado
+    if (process.env.NODE_ENV !== 'test') {
+      const discordPayload = buildTradingEventWebhookPayload(event);
+      void sendDiscordWebhookPayload(discordPayload);
+    }
+
     const providers = this.listProviders();
     if (providers.length === 0) return results;
 

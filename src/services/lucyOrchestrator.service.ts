@@ -7,6 +7,7 @@ import Strategy from '../models/Strategy';
 import { strategyEngine, EvaluatedIndicators, StrategyConfig } from '../engine/StrategyEngine';
 import { LUCY_INTEGRATION } from '../integrations/lucy/lucy.pending';
 import { workerLogger } from '../utils/logger';
+import { integrationRegistry } from '../integrations';
 
 export type LucyStrategyAction = 'enter_long' | 'enter_short' | 'exit' | 'hold';
 
@@ -145,6 +146,30 @@ export class LucyOrchestrator {
             }
           : { error: result.reason },
       });
+      if (result.action === 'enter_long' || result.action === 'enter_short') {
+        const cfg = strategy.config as StrategyConfig;
+        const side: 'buy' | 'sell' = result.action === 'enter_long' ? 'buy' : 'sell';
+        void integrationRegistry.dispatchEvent({
+          type: 'signal.detected',
+          userId: strategy.userId,
+          title: strategy.name,
+          message:
+            result.reason ||
+            `Lucy detectó oportunidad de ${side === 'buy' ? 'COMPRA' : 'VENTA'} en ${cfg.symbol}`,
+          symbol: cfg.symbol,
+          side,
+          broker: cfg.broker || 'binance',
+          price: result.price || undefined,
+          strategyId: strategy.id,
+          timestamp: Date.now(),
+          meta: {
+            strategyName: strategy.name,
+            confidence: result.confidence ?? null,
+            source: 'lucy',
+            autoExecute: Boolean(cfg.autoExecute && process.env.LUCY_AUTO_TRADE === 'true'),
+          },
+        });
+      }
     } catch (err: any) {
       workerLogger.error(`[Lucy] Error guardando señal: ${err.message}`);
     }

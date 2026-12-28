@@ -344,6 +344,13 @@ export class OrderExecutor {
       quantity: config.quantity,
       strategyId: strategy.id,
       timestamp: Date.now(),
+      meta: {
+        strategyName: strategy.name,
+        ticket: result.ticket ?? null,
+        sl: slPrice ?? null,
+        tp: tpPrice ?? null,
+        source: fromLucy ? 'lucy' : 'strategy',
+      },
     });
   }
 
@@ -721,6 +728,13 @@ export class OrderExecutor {
       pnlPct: Number(pnl),
       strategyId: strategy.id,
       timestamp: Date.now(),
+      meta: {
+        strategyName: strategy.name,
+        entryPrice: state.entryPrice,
+        reason,
+        holdMin,
+        ticket: state.ticket ?? null,
+      },
     });
   }
 

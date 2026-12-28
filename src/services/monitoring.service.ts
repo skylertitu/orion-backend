@@ -2,6 +2,10 @@ import { logger } from '../utils/logger';
 import { readWorkerHeartbeat, type CrossProcessWorkerHeartbeat } from './workerLock.service';
 import { recordStabilityEvent } from './stabilityLog.service';
 import { getOrionStage } from '../config/environmentGuard';
+import {
+  buildOpsAlertWebhookPayload,
+  sendDiscordWebhookPayload,
+} from './discordNotifier';
 
 export type OpsAlertSeverity = 'info' | 'warning' | 'critical';
 
@@ -169,24 +173,8 @@ class MonitoringService {
 
     const webhookUrl = (process.env.OPS_ALERT_WEBHOOK_URL || '').trim();
     if (webhookUrl && process.env.NODE_ENV !== 'test') {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
-        await fetch(webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            service: 'orion-backend',
-            stage: getOrionStage(),
-            ...alert,
-            content: `[ORION:${getOrionStage().toUpperCase()}][${alert.severity.toUpperCase()}] ${alert.title}: ${alert.message}`,
-          }),
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-      } catch (err: any) {
-        logger.warn(`[OPS_ALERT] No se pudo enviar alerta a OPS_ALERT_WEBHOOK_URL: ${err?.message || err}`);
-      }
+      const payload = buildOpsAlertWebhookPayload(alert);
+      await sendDiscordWebhookPayload(payload, webhookUrl);
     }
 
     return alert;

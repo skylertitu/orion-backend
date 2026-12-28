@@ -11,6 +11,7 @@ import {
   EvaluatedIndicators,
 } from './StrategyEngine';
 import { workerLogger, tradeLogger } from '../utils/logger';
+import { integrationRegistry } from '../integrations';
 import { signedPnlPct, spreadPnlPct, evaluateRiskLimits } from './pnl';
 import { StrategyState } from './StrategyState';
 import { OrderExecutor } from './OrderExecutor';
@@ -241,11 +242,13 @@ export class StrategyRunner {
 
   async logSignal(strategy: Strategy, signal: any, indicators: EvaluatedIndicators): Promise<void> {
     if (signal.action === 'hold') return;
+    const cfg = (strategy.config as any) || {};
+    const symbol = signal.symbol || cfg.symbol || '';
     try {
       await Signal.create({
         strategyId: strategy.id,
         userId: strategy.userId,
-        symbol: signal.symbol || (strategy.config as any)?.symbol || '',
+        symbol,
         action: signal.action,
         confidence: signal.confidence || 0,
         reason: signal.reason || '',
@@ -254,6 +257,26 @@ export class StrategyRunner {
         executed: false,
         source: 'strategy',
       });
+      if (signal.action === 'buy' || signal.action === 'sell') {
+        void integrationRegistry.dispatchEvent({
+          type: 'signal.detected',
+          userId: strategy.userId,
+          title: strategy.name,
+          message: signal.reason || `Oportunidad de ${signal.action === 'buy' ? 'COMPRA' : 'VENTA'} detectada en ${symbol}`,
+          symbol,
+          side: signal.action,
+          broker: cfg.broker || 'binance',
+          price: Number(signal.price || 0) || undefined,
+          strategyId: strategy.id,
+          timestamp: Date.now(),
+          meta: {
+            strategyName: strategy.name,
+            confidence: signal.confidence ?? null,
+            source: 'strategy',
+            autoExecute: Boolean(strategy.isActive),
+          },
+        });
+      }
     } catch (err: any) {
       workerLogger.error(`[StrategyRunner] Error guardando señal: ${err.message}`);
     }
