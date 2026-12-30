@@ -9,11 +9,12 @@
   "scripts": {
     "dev": "tsx watch --exclude logs --exclude backups --exclude dist src/app.ts",
     "start": "node dist/app.js",
+    "start:light": "node --max-old-space-size=512 dist/app.js",
     "start:dev": "tsx src/app.ts",
     "build": "tsc",
     "lint": "tsc --noEmit",
     "test": "jest --forceExit",
-    "ci": "npm run lint && npm test && npm run build",
+    "ci": "pnpm run lint && pnpm test && pnpm run build",
     "worker": "node dist/worker.js",
     "worker:dev": "tsx src/worker.ts",
     "watchdog": "node dist/watchdog.js",
