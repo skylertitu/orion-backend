@@ -5,6 +5,7 @@
 // ============================================================
 import { spawn, ChildProcess } from 'child_process';
 import { randomBytes } from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import { logger } from '../../utils/logger';
 
@@ -83,7 +84,9 @@ class MT5NativeService {
       // Si había un proceso hijo anterior colgado, cerrarlo antes de abrir otro
       this.stopSidecar();
 
-      const scriptPath = path.resolve(__dirname, 'mt5_sidecar.py');
+      const distScript = path.resolve(__dirname, 'mt5_sidecar.py');
+      const srcScript = path.resolve(__dirname, '../../../src/integrations/metatrader/mt5_sidecar.py');
+      const scriptPath = fs.existsSync(distScript) ? distScript : srcScript;
       logger.info(`[MT5-Native] Iniciando sidecar nativo de MetaTrader 5: py ${scriptPath}`);
 
       const child = spawn('py', [scriptPath], {

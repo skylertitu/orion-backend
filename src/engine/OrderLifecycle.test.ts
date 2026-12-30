@@ -201,17 +201,25 @@ describe('Order Lifecycle, Idempotency & Reconciliation Tests', () => {
   describe('4. Multi-Market Execution (Forex, Commodities & Crypto)', () => {
     let savedForce: string | undefined;
     let savedPaper: string | undefined;
+    let savedAllowTestnet: string | undefined;
 
     beforeEach(() => {
       savedForce = process.env.FORCE_PAPER_TRADING;
       savedPaper = process.env.PAPER_TRADING;
+      savedAllowTestnet = process.env.ALLOW_TESTNET_EXECUTION;
       delete process.env.FORCE_PAPER_TRADING;
       delete process.env.PAPER_TRADING;
+      delete process.env.ALLOW_TESTNET_EXECUTION;
+      jest.spyOn(riskService, 'assertCanOpen').mockResolvedValue({ ok: true });
+      jest.spyOn(BrokerAccount, 'findOne').mockResolvedValue(null);
+      jest.spyOn(Trade, 'findAll').mockResolvedValue([]);
     });
 
     afterEach(() => {
       if (savedForce !== undefined) process.env.FORCE_PAPER_TRADING = savedForce;
       if (savedPaper !== undefined) process.env.PAPER_TRADING = savedPaper;
+      if (savedAllowTestnet !== undefined) process.env.ALLOW_TESTNET_EXECUTION = savedAllowTestnet;
+      else delete process.env.ALLOW_TESTNET_EXECUTION;
     });
 
     it('executes Forex EURUSD order on MT5 without corrupting symbol into USDT', async () => {

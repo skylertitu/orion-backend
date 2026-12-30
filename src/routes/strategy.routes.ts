@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   getStrategies,
   getStrategy,
+  getStrategyLive,
   createStrategy,
   updateStrategy,
   toggleStrategy,
@@ -17,6 +18,7 @@ router.use(requireCapability('strategies_auto'));
 
 router.get('/', getStrategies);
 router.post('/', createStrategy);
+router.get('/:id/live', getStrategyLive);
 router.get('/:id', getStrategy);
 router.patch('/:id', updateStrategy);
 router.patch('/:id/toggle', toggleStrategy);

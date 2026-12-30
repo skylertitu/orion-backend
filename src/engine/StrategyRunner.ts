@@ -18,7 +18,7 @@ import {
 import { workerLogger, tradeLogger } from '../utils/logger';
 import { integrationRegistry } from '../integrations';
 import { signedPnlPct, spreadPnlPct, evaluateRiskLimits } from './pnl';
-import { StrategyState } from './StrategyState';
+import { StrategyState, recordStrategyTelemetry } from './StrategyState';
 import { OrderExecutor } from './OrderExecutor';
 import { tradingEngine } from './TradingEngine';
 import { BrokerId } from './engine.types';
@@ -556,6 +556,14 @@ export class StrategyRunner {
     workerLogger.info(
       `#${strategy.id} ${strategy.name} | JC ${signal.tag || preset?.tag || 'BJ26'} ${config.symbol} | action=${signal.action} | conf=${signal.confidence.toFixed(2)} | ${signal.reason}`
     );
+    recordStrategyTelemetry(strategy.id, {
+      kind: signal.action === 'hold' ? 'scan' : 'signal',
+      action: signal.action,
+      message: signal.reason || `Escaneo ${config.symbol}`,
+      price: ctx.currentPrice,
+      confidence: signal.confidence,
+      blockedByRisk: signal.action === 'hold' ? null : undefined,
+    });
 
     if (signal.action === 'enter_long' || signal.action === 'enter_short') {
       const side = signal.action === 'enter_long' ? 'buy' : 'sell';
@@ -962,6 +970,14 @@ export class StrategyRunner {
     workerLogger.info(
       `#${strategy.id} ${strategy.name} | ${config.symbol} | action=${signal.action} | conf=${signal.confidence.toFixed(2)} | pos=${state?.inPosition ? 'OPEN' : 'NONE'} | ${signal.reason}`
     );
+    recordStrategyTelemetry(strategy.id, {
+      kind: signal.action === 'hold' ? 'scan' : 'signal',
+      action: signal.action,
+      message: signal.reason || `Escaneo ${config.symbol}`,
+      price: ctx.currentPrice,
+      confidence: signal.confidence,
+      blockedByRisk: signal.action === 'hold' ? null : undefined,
+    });
 
     if (state?.inPosition) {
       const timerExit = strategyEngine.shouldAutoCloseByTime(

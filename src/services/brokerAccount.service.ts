@@ -104,6 +104,39 @@ export class BrokerAccountService {
     if (input.brokerId === 'mt5' && process.env.MT_ENABLED !== 'true') {
       throw new Error('MetaTrader no está activo. Solo puedes conectar brokers en funcionamiento.');
     }
+
+    // Evitar duplicados de MetaTrader 5 para el mismo usuario (mismo login o mismo enlace local)
+    if (input.brokerId === 'mt5') {
+      const existingMt5 = await BrokerAccount.findAll({
+        where: { userId: input.userId, brokerId: 'mt5' },
+        order: [['id', 'ASC']],
+      });
+      const reqConnMode = String((input.meta as Record<string, unknown> | undefined)?.connectionMode || '');
+      const reqLogin = input.externalRef ? String(input.externalRef).trim() : '';
+
+      const duplicate = existingMt5.find((acc) => {
+        if (reqLogin && acc.externalRef && String(acc.externalRef).trim() === reqLogin) return true;
+        const accConnMode = String((acc.meta as Record<string, unknown> | null)?.connectionMode || '');
+        if (reqConnMode === 'local_terminal' && accConnMode === 'local_terminal') return true;
+        return false;
+      });
+
+      if (duplicate) {
+        if (input.isPrimary) await clearPrimaryForUser(input.userId, 'mt5', duplicate.id);
+        await duplicate.update({
+          ...(input.isPrimary ? { isPrimary: true } : {}),
+          ...applyCredentials(input.credentials),
+        });
+        try {
+          await this.testConnection(input.userId, duplicate.id);
+          await duplicate.reload();
+        } catch {
+          /* mantener estado actual si falla */
+        }
+        return toPublicView(duplicate);
+      }
+    }
+
     if (input.isPrimary) await clearPrimaryForUser(input.userId, input.brokerId);
 
     const initialMode = executionModeOf(input.meta, input.environment);
@@ -132,6 +165,37 @@ export class BrokerAccountService {
       await account.reload();
     } catch {
       /* si falla la autoverificación, mantiene el estado base */
+    }
+
+    // Si el enlace local descubrió un login que ya existía en otro registro MT5 del mismo usuario,
+    // consolidar en el registro existente y eliminar el duplicado recién creado.
+    if (account.brokerId === 'mt5' && account.externalRef) {
+      const existingSameLogin = await BrokerAccount.findOne({
+        where: {
+          userId: input.userId,
+          brokerId: 'mt5',
+          externalRef: account.externalRef,
+          id: { [Op.ne]: account.id },
+        },
+        order: [['id', 'ASC']],
+      });
+      if (existingSameLogin) {
+        await existingSameLogin.update({
+          environment: account.environment,
+          accountType: account.accountType,
+          status: account.status,
+          lastError: account.lastError,
+          lastCheckedAt: account.lastCheckedAt,
+          meta: {
+            ...(existingSameLogin.meta || {}),
+            ...(account.meta || {}),
+            magic: (existingSameLogin.meta as Record<string, unknown> | null)?.magic || magicForAccount(existingSameLogin.id),
+          },
+        });
+        await account.destroy();
+        await existingSameLogin.reload();
+        return toPublicView(existingSameLogin);
+      }
     }
 
     return toPublicView(account);
@@ -206,8 +270,14 @@ export class BrokerAccountService {
     try {
       const mode = executionModeOf(account.meta, account.environment);
 
-      // Si es cuenta DEMO de MT5: lista para simulación con cotizaciones reales
-      if (account.brokerId === 'mt5' && mode === 'demo') {
+      // Si es cuenta DEMO de MT5 puramente simulada (sin enlace nativo local), marcar lista
+      const connMode = String((account.meta as Record<string, unknown> | null)?.connectionMode || '');
+      const isNativeMt5 =
+        account.brokerId === 'mt5' &&
+        process.env.NODE_ENV !== 'test' &&
+        (connMode === 'local_terminal' || connMode === 'native_credentials' || mode === 'live');
+
+      if (account.brokerId === 'mt5' && mode === 'demo' && !isNativeMt5) {
         return this.applyConnectionResult(
           account,
           true,
@@ -221,10 +291,10 @@ export class BrokerAccountService {
         brokerAccountId: accountId,
       });
 
-      // Conexión nativa de MetaTrader 5 en PC:
+      // Conexión nativa de MetaTrader 5 en PC (tanto DEMO como REAL):
       // - Sin contraseña (recomendado): enlaza directamente a la app MetaTrader 5 abierta en tu PC.
       // - Con Login + Contraseña + Servidor: autentica en la terminal MT5 local.
-      if (account.brokerId === 'mt5' && mode === 'live' && process.env.NODE_ENV !== 'test') {
+      if (isNativeMt5) {
         const login = account.externalRef || '';
         const password = resolved.credentials.apiSecret || resolved.credentials.passphrase || resolved.credentials.apiKey || '';
         const server = (account.meta as any)?.server || '';
@@ -238,10 +308,18 @@ export class BrokerAccountService {
         if (nativeRes.success && nativeRes.account) {
           const acc = nativeRes.account;
           const algoOn = acc.trade_allowed !== false;
+          const isDemoAccount =
+            acc.trade_mode === 0 ||
+            String(acc.trade_mode_label || '').toLowerCase() === 'demo' ||
+            /demo/i.test(String(acc.server || ''));
           await account.update({
             externalRef: acc.login ? String(acc.login) : account.externalRef,
+            environment: isDemoAccount ? 'testnet' : 'mainnet',
+            accountType: isDemoAccount ? 'demo' : 'live',
             meta: {
               ...(account.meta || {}),
+              executionMode: isDemoAccount ? 'demo' : 'live',
+              tradeMode: isDemoAccount ? 'demo' : 'real',
               connectionMode: login && password && server ? 'native_credentials' : 'local_terminal',
               balance: acc.balance,
               equity: acc.equity,
@@ -257,8 +335,8 @@ export class BrokerAccountService {
             true,
             'connected',
             algoOn
-              ? `Conectado directo a tu app MetaTrader 5: Cuenta #${acc.login} (${acc.server}) · Balance: ${acc.balance} ${acc.currency || 'USD'}`
-              : `Conectado a MetaTrader 5 (#${acc.login} · ${acc.server}), pero activa 'Algo Trading' en tu app MT5 para ejecutar órdenes.`
+              ? `Conectado a tu MetaTrader 5 (${isDemoAccount ? 'DEMO' : 'REAL'}): Cuenta #${acc.login} (${acc.server}) · Balance: ${acc.balance} ${acc.currency || 'USD'}`
+              : `Conectado a MetaTrader 5 (#${acc.login} · ${acc.server}), pero activa 'Algo Trading' en verde dentro de MT5 para enviar órdenes.`
           );
         }
 

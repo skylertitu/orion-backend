@@ -7,6 +7,7 @@ import { RiskSettings, Trade } from '../models';
 describe('Risk Management & Paper Trading - Stress & Edge Cases', () => {
   beforeEach(() => {
     jest.restoreAllMocks();
+    jest.spyOn(Trade, 'count').mockResolvedValue(0);
   });
 
   describe('1. Stop Loss & Take Profit Edge Cases', () => {

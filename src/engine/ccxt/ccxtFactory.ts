@@ -7,7 +7,7 @@ function loadCcxt(): typeof import('ccxt') {
     // Carga diferida: evita cargar +100 exchanges (~400 MB RAM) al arrancar el backend
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const mod = require('ccxt');
-    cachedCcxt = mod?.default ?? mod;
+    cachedCcxt = typeof mod?.binance === 'function' ? mod : mod?.default ?? mod;
   }
   return cachedCcxt!;
 }

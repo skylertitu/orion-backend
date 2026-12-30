@@ -9,7 +9,7 @@ import { SpreadSignal } from '../services/spreadAnalyzer';
 import { workerLogger, tradeLogger } from '../utils/logger';
 import { assertCanOpen, recordBrokerResult } from '../services/risk.service';
 import { signedPnlRatio, signedPnlPct, spreadPnlRatio, spreadPnlPct } from './pnl';
-import { StrategyState } from './StrategyState';
+import { StrategyState, recordStrategyTelemetry } from './StrategyState';
 import { integrationRegistry } from '../integrations';
 import { recordStabilityEvent } from '../services/stabilityLog.service';
 
@@ -80,6 +80,13 @@ export class OrderExecutor {
     if (!allowed.ok) {
       workerLogger.warn(`[Risk] Bloqueo en estrategia #${strategy.id}: ${allowed.reason}`);
       errors.push(`Risk: ${allowed.reason}`);
+      recordStrategyTelemetry(strategy.id, {
+        kind: 'risk',
+        action: 'blocked_risk',
+        message: allowed.reason || 'Orden bloqueada por límite de riesgo',
+        price,
+        blockedByRisk: allowed.reason || 'Orden bloqueada por límite de riesgo',
+      });
       return;
     }
 
@@ -216,6 +223,12 @@ export class OrderExecutor {
     if (!result.success) {
       workerLogger.error(`[OrderExecutor] Error abriendo orden: ${result.error}`);
       errors.push(`Open ${config.symbol}: ${result.error}`);
+      recordStrategyTelemetry(strategy.id, {
+        kind: 'error',
+        action: 'order_failed',
+        message: result.error || 'Orden rechazada por el broker',
+        price,
+      });
       if (result.uncertain && pendingTrade) {
         await pendingTrade
           .update({
@@ -336,6 +349,14 @@ export class OrderExecutor {
       ticket: result.ticket,
       tradeId,
       quantity: config.quantity,
+    });
+
+    recordStrategyTelemetry(strategy.id, {
+      kind: 'order',
+      action: side === 'buy' ? 'opened_long' : 'opened_short',
+      message: `Orden ${side.toUpperCase()} ejecutada @ ${(result.executedPrice || price).toFixed(2)} (ticket ${result.ticket ?? '-'})`,
+      price: result.executedPrice || price,
+      blockedByRisk: null,
     });
 
     tradeLogger.info('POSITION_OPENED', {

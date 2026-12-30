@@ -9,13 +9,21 @@ import { accountResolver } from './AccountResolver';
 import { metatraderService } from '../integrations/metatrader/mt.service';
 
 describe('Broker Integration & Resilience (Binance, Bybit & MT5)', () => {
+  const savedAllowTestnet = process.env.ALLOW_TESTNET_EXECUTION;
+
   beforeEach(() => {
     jest.restoreAllMocks();
     process.env.PAPER_TRADING = 'false';
+    delete process.env.ALLOW_TESTNET_EXECUTION;
   });
 
   afterEach(() => {
     process.env.PAPER_TRADING = 'false';
+    if (savedAllowTestnet !== undefined) {
+      process.env.ALLOW_TESTNET_EXECUTION = savedAllowTestnet;
+    } else {
+      delete process.env.ALLOW_TESTNET_EXECUTION;
+    }
   });
 
   // ============================================================
