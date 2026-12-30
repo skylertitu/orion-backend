@@ -335,6 +335,38 @@ export function buildTradingEventWebhookPayload(event: IntegrationEvent): Discor
   };
 }
 
+export async function postDiscordWebhook(
+  webhookUrl: string,
+  payload: DiscordWebhookPayload
+): Promise<{ ok: boolean; status?: number; error?: string }> {
+  const url = webhookUrl.trim();
+  if (!url) {
+    return { ok: false, error: 'Falta la URL del Webhook de Discord' };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      const detail = `Discord respondió HTTP ${res.status}`;
+      logger.warn(`[DiscordWebhook] ${detail} al enviar ${payload.code || payload.eventType || 'test'}`);
+      return { ok: false, status: res.status, error: detail };
+    }
+    return { ok: true, status: res.status };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    logger.warn(`[DiscordWebhook] No se pudo entregar mensaje a webhook: ${msg}`);
+    return { ok: false, error: msg };
+  }
+}
+
 export async function sendDiscordWebhookPayload(
   payload: DiscordWebhookPayload,
   webhookUrlOverride?: string
@@ -349,23 +381,6 @@ export async function sendDiscordWebhookPayload(
   ).trim();
   if (!webhookUrl) return false;
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) {
-      logger.warn(`[DiscordWebhook] Respuesta HTTP ${res.status} al enviar ${payload.code || payload.eventType}`);
-      return false;
-    }
-    return true;
-  } catch (err: any) {
-    logger.warn(`[DiscordWebhook] No se pudo entregar mensaje a webhook: ${err?.message || err}`);
-    return false;
-  }
+  const result = await postDiscordWebhook(webhookUrl, payload);
+  return result.ok;
 }

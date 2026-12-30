@@ -3,7 +3,7 @@
 // Soporta: Crypto (Binance/Bybit), Forex/CFDs (MT4/MT5), Solana SPL (Jupiter)
 // ============================================================
 
-export type MarketCategory = 'crypto' | 'forex' | 'commodities' | 'indices' | 'solana';
+export type MarketCategory = 'crypto' | 'forex' | 'commodities' | 'indices' | 'synthetics' | 'solana';
 
 export interface MarketPair {
   symbol: string;
@@ -41,6 +41,15 @@ export const INDEX_PAIRS: MarketPair[] = [
   { symbol: 'GER40', name: 'DAX 40 Alemania', category: 'indices', base: 'GER40', quote: 'EUR', defaultBroker: 'mt5' },
 ];
 
+export const SYNTHETIC_PAIRS: MarketPair[] = [
+  { symbol: 'BOOM1000', name: 'Boom 1000 Index (Deriv)', category: 'synthetics', base: 'BOOM1000', quote: 'USD', defaultBroker: 'mt5' },
+  { symbol: 'BOOM500', name: 'Boom 500 Index (Deriv)', category: 'synthetics', base: 'BOOM500', quote: 'USD', defaultBroker: 'mt5' },
+  { symbol: 'BOOM300', name: 'Boom 300 Index (Deriv)', category: 'synthetics', base: 'BOOM300', quote: 'USD', defaultBroker: 'mt5' },
+  { symbol: 'CRASH1000', name: 'Crash 1000 Index (Deriv)', category: 'synthetics', base: 'CRASH1000', quote: 'USD', defaultBroker: 'mt5' },
+  { symbol: 'CRASH500', name: 'Crash 500 Index (Deriv)', category: 'synthetics', base: 'CRASH500', quote: 'USD', defaultBroker: 'mt5' },
+  { symbol: 'CRASH300', name: 'Crash 300 Index (Deriv)', category: 'synthetics', base: 'CRASH300', quote: 'USD', defaultBroker: 'mt5' },
+];
+
 export const CRYPTO_PAIRS: MarketPair[] = [
   { symbol: 'BTCUSDT', name: 'Bitcoin', category: 'crypto', base: 'BTC', quote: 'USDT', defaultBroker: 'binance' },
   { symbol: 'ETHUSDT', name: 'Ethereum', category: 'crypto', base: 'ETH', quote: 'USDT', defaultBroker: 'binance' },
@@ -76,6 +85,7 @@ export const ALL_ORION_MARKETS: MarketPair[] = [
   ...FOREX_PAIRS,
   ...COMMODITY_PAIRS,
   ...INDEX_PAIRS,
+  ...SYNTHETIC_PAIRS,
 ];
 
 const KNOWN_QUOTES = ['USDT', 'USDC', 'BUSD', 'FDUSD', 'USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'BTC', 'ETH'];
@@ -92,11 +102,12 @@ export function normalizeAnyMarketSymbol(symbol: string, broker?: string): strin
   const isMt = broker === 'mt5';
   const isForexOrCfd = FOREX_PAIRS.some((p) => clean.startsWith(p.symbol)) ||
     COMMODITY_PAIRS.some((p) => clean.startsWith(p.symbol)) ||
-    INDEX_PAIRS.some((p) => clean.startsWith(p.symbol));
+    INDEX_PAIRS.some((p) => clean.startsWith(p.symbol)) ||
+    SYNTHETIC_PAIRS.some((p) => clean.startsWith(p.symbol));
 
   if (isMt || isForexOrCfd) {
     // Si viene con sufijo común de broker MT5 (e.g. EURUSDm, EURUSD.pro, EURUSD_i)
-    for (const p of [...FOREX_PAIRS, ...COMMODITY_PAIRS, ...INDEX_PAIRS]) {
+    for (const p of [...FOREX_PAIRS, ...COMMODITY_PAIRS, ...INDEX_PAIRS, ...SYNTHETIC_PAIRS]) {
       if (clean.startsWith(p.symbol)) {
         return p.symbol;
       }

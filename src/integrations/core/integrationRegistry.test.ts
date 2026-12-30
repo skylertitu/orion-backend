@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { IntegrationRegistry } from './integrationRegistry';
+import { DiscordIntegrationProvider } from '../discord/discord.provider';
 import { TwitterIntegrationProvider, buildOAuth1Header, formatTweetText } from '../twitter/twitter.provider';
 import {
   WhatsAppIntegrationProvider,
@@ -8,7 +9,7 @@ import {
 } from '../whatsapp/whatsapp.provider';
 import { IntegrationEvent, IntegrationProvider, IntegrationStoredConfig } from './integration.types';
 
-describe('Integration Hub (Twitter/X & WhatsApp)', () => {
+describe('Integration Hub (Discord, Twitter/X & WhatsApp)', () => {
   const originalEnv = { ...process.env };
 
   afterEach(() => {
@@ -167,5 +168,68 @@ describe('Integration Hub (Twitter/X & WhatsApp)', () => {
     });
 
     expect(sent).toEqual(['trade.opened']);
+  });
+
+  it('registers Discord provider, masks webhook URL and delivers trading embeds', async () => {
+    const registry = new IntegrationRegistry();
+    const discord = new DiscordIntegrationProvider();
+    registry.register(discord);
+
+    const view = registry.toPublicView(discord, {
+      enabled: true,
+      events: ['signal.detected', 'trade.opened', 'trade.closed'],
+      credentials: {
+        webhookUrl: 'https://discord.com/api/webhooks/1234567890/super-secret-token-xyz',
+        channelLabel: '#senales-vip',
+      },
+    });
+
+    expect(view.status.configured).toBe(true);
+    expect(view.status.ready).toBe(true);
+    expect(view.status.mode).toBe('webhook');
+    expect(view.config.credentials.webhookUrl).toContain('••••');
+    expect(view.config.credentials.webhookUrl).not.toContain('super-secret-token');
+    expect(view.config.credentials.channelLabel).toBe('#senales-vip');
+
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 204,
+    } as Response);
+
+    const delivery = await discord.send(
+      {
+        type: 'signal.detected',
+        userId: 1,
+        title: 'EMA Trend BTC',
+        message: 'Cruce alcista confirmado',
+        symbol: 'BTCUSDT',
+        side: 'buy',
+        broker: 'binance',
+        price: 49100,
+      },
+      {
+        enabled: true,
+        events: ['signal.detected'],
+        credentials: {
+          webhookUrl: 'https://discord.com/api/webhooks/1234567890/super-secret-token-xyz',
+          channelLabel: '#senales-vip',
+        },
+      }
+    );
+
+    expect(delivery.success).toBe(true);
+    expect(delivery.providerId).toBe('discord');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const testRes = await discord.testConnection({
+      enabled: true,
+      events: ['signal.detected'],
+      credentials: {
+        webhookUrl: 'https://discord.com/api/webhooks/1234567890/super-secret-token-xyz',
+        channelLabel: '#senales-vip',
+      },
+    });
+    expect(testRes.ok).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });

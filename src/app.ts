@@ -9,6 +9,7 @@ import './models';
 import { runMigrations } from './db/migrator';
 import routes from './routes';
 import { metatraderService } from './integrations/metatrader/mt.service';
+import { mt5NativeService } from './integrations/metatrader/mt5Native.service';
 import { registerDefaultIntegrations } from './integrations';
 import { tradingEngine } from './engine/TradingEngine';
 import { BinanceAdapter } from './engine/adapters/BinanceAdapter';
@@ -82,7 +83,7 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
   }
   return next(err);
 });
-if (process.env.NODE_ENV !== 'production') {
+if (process.env.NODE_ENV !== 'production' && process.env.ENABLE_SWAGGER === 'true') {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const swaggerUi = require('swagger-ui-express');
@@ -179,6 +180,7 @@ const start = async () => {
         if (process.env.MT_ENABLED === 'true') {
           metatraderService.disconnect();
         }
+        mt5NativeService.stopSidecar();
       } catch (err: any) {
         logger.warn(`[Server] Error al detener worker/MT5: ${err?.message}`);
       }

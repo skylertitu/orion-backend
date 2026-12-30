@@ -166,6 +166,8 @@ export class MT5Adapter implements IBrokerAdapter {
           tp: order.tp,
           comment,
           magic: this.magic,
+          orderType: order.orderType,
+          price: order.limitPrice,
         });
 
         if (nativeRes.success && nativeRes.ticket) {
@@ -347,7 +349,7 @@ export class MT5Adapter implements IBrokerAdapter {
       }));
   }
 
-  async closePosition(ticket: string | number): Promise<OrderResult> {
+  async closePosition(ticket: string | number, volume?: number): Promise<OrderResult> {
     if (!this.accountId || !this.magic) {
       return {
         success: false,
@@ -405,7 +407,9 @@ export class MT5Adapter implements IBrokerAdapter {
             };
           }
         }
-        const nativeClose = await mt5NativeService.closePosition(ticket).catch(() => ({ success: false }));
+        const nativeClose = await mt5NativeService
+          .closePosition(ticket, volume)
+          .catch(() => ({ success: false }));
         if (nativeClose.success) {
           return {
             success: true,
@@ -445,6 +449,88 @@ export class MT5Adapter implements IBrokerAdapter {
     } catch (err: any) {
       return { success: false, broker: this.brokerId, symbol: position.symbol, side: 'sell', ticket, error: err.message };
     }
+  }
+
+  async modifyPosition(
+    ticket: string | number,
+    params: { sl?: number | null; tp?: number | null }
+  ): Promise<OrderResult> {
+    if (!this.accountId || !this.userId || !this.magic) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        symbol: '',
+        side: 'buy',
+        ticket,
+        error: 'Conecta una cuenta MetaTrader antes de modificar posiciones.',
+      };
+    }
+
+    const isNativeAlive = await mt5NativeService.ping().catch(() => false);
+    if (!isNativeAlive) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        symbol: '',
+        side: 'buy',
+        ticket,
+        error: 'Conector nativo MT5 no disponible para modificar SL/TP.',
+      };
+    }
+
+    const nativeStatus = await mt5NativeService.getStatus().catch(() => ({
+      connected: false,
+      sidecarRunning: false,
+      account: undefined as { login?: number | string; server?: string } | undefined,
+    }));
+    if (!nativeStatus.connected) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        symbol: '',
+        side: 'buy',
+        ticket,
+        error: 'MetaTrader 5 no está conectado.',
+      };
+    }
+
+    const identityErr = this.verifyNativeSessionIdentity(nativeStatus.account);
+    if (identityErr) {
+      return { success: false, broker: this.brokerId, symbol: '', side: 'buy', ticket, error: identityErr };
+    }
+    const demoErr = this.verifyStagingDemoMode(nativeStatus.account);
+    if (demoErr) {
+      return { success: false, broker: this.brokerId, symbol: '', side: 'buy', ticket, error: demoErr };
+    }
+
+    const owned = await this.getPositions();
+    const position = owned.find((p) => String(p.ticket) === String(ticket));
+    if (!position) {
+      return {
+        success: false,
+        broker: this.brokerId,
+        symbol: '',
+        side: 'buy',
+        ticket,
+        error: `Posición #${ticket} no encontrada o no pertenece a tu cuenta MT5.`,
+      };
+    }
+
+    const res = await mt5NativeService.modifyPosition(ticket, params.sl, params.tp);
+    return {
+      success: res.success,
+      broker: this.brokerId,
+      ticket,
+      symbol: position.symbol,
+      side: position.side,
+      brokerAccountId: this.accountId,
+      error: res.error,
+      raw: res,
+    };
+  }
+
+  async partialClosePosition(ticket: string | number, volume: number): Promise<OrderResult> {
+    return this.closePosition(ticket, volume);
   }
 
   async closeOwnedPositions(): Promise<OrderResult> {

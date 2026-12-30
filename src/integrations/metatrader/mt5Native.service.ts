@@ -13,6 +13,7 @@ const SIDECAR_URL = process.env.MT5_SIDECAR_URL || 'http://127.0.0.1:5558';
 class MT5NativeService {
   private sidecarProcess: ChildProcess | null = null;
   private isStarting = false;
+  private retryCooldownUntil = 0;
   private readonly sidecarToken: string;
 
   constructor() {
@@ -23,6 +24,18 @@ class MT5NativeService {
     return this.sidecarToken;
   }
 
+  /** Detiene el proceso hijo de Python al cerrar el backend para evitar procesos huérfanos en RAM. */
+  stopSidecar(): void {
+    const proc = this.sidecarProcess;
+    this.sidecarProcess = null;
+    if (!proc || proc.killed) return;
+    try {
+      proc.kill();
+    } catch {
+      /* ignorar si ya salió */
+    }
+  }
+
   private authHeaders(extra: Record<string, string> = {}): Record<string, string> {
     return {
       'X-Orion-Sidecar-Token': this.sidecarToken,
@@ -30,22 +43,51 @@ class MT5NativeService {
     };
   }
 
+  private async probeSidecar(): Promise<'ok' | 'unauthorized' | 'down'> {
+    if (process.env.NODE_ENV === 'test') return 'down';
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1500);
+      const res = await fetch(`${SIDECAR_URL}/status`, {
+        headers: this.authHeaders(),
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (res.ok) return 'ok';
+      if (res.status === 401 || res.status === 403) return 'unauthorized';
+      return 'down';
+    } catch {
+      return 'down';
+    }
+  }
+
   async ensureSidecar(): Promise<boolean> {
     if (process.env.NODE_ENV === 'test') return false;
-    try {
-      const alive = await this.ping();
-      if (alive) return true;
-    } catch {}
+    const probe = await this.probeSidecar();
+    if (probe === 'ok') return true;
+    if (probe === 'unauthorized') {
+      // Ya existe un sidecar escuchando en 5558 con otro token: NO spawnear procesos duplicados en bucle.
+      if (Date.now() >= this.retryCooldownUntil) {
+        logger.warn(
+          '[MT5-Native] Ya hay un proceso en 127.0.0.1:5558 con otro token. Define ORION_MT5_SIDECAR_TOKEN fijo en .env o cierra el sidecar anterior.'
+        );
+        this.retryCooldownUntil = Date.now() + 60_000;
+      }
+      return false;
+    }
 
-    if (this.isStarting) return false;
+    if (this.isStarting || Date.now() < this.retryCooldownUntil) return false;
     this.isStarting = true;
 
     try {
+      // Si había un proceso hijo anterior colgado, cerrarlo antes de abrir otro
+      this.stopSidecar();
+
       const scriptPath = path.resolve(__dirname, 'mt5_sidecar.py');
       logger.info(`[MT5-Native] Iniciando sidecar nativo de MetaTrader 5: py ${scriptPath}`);
 
       const child = spawn('py', [scriptPath], {
-        detached: true,
+        detached: false,
         stdio: 'ignore',
         windowsHide: true,
         env: {
@@ -54,19 +96,29 @@ class MT5NativeService {
         },
       });
 
-      child.unref();
+      child.once('exit', () => {
+        if (this.sidecarProcess === child) {
+          this.sidecarProcess = null;
+        }
+      });
+
       this.sidecarProcess = child;
 
       // Esperar hasta 6 segundos a que el sidecar abra el puerto HTTP
       for (let i = 0; i < 12; i++) {
         await new Promise((r) => setTimeout(r, 500));
-        if (await this.ping()) {
+        if ((await this.probeSidecar()) === 'ok') {
           logger.info('[MT5-Native] Sidecar nativo de MetaTrader 5 listo en 127.0.0.1:5558');
+          this.retryCooldownUntil = 0;
           this.isStarting = false;
           return true;
         }
       }
+
+      // Cooldown de 30s tras fallo para no multiplicar procesos Python en cada ciclo del Worker
+      this.retryCooldownUntil = Date.now() + 30_000;
     } catch (err: any) {
+      this.retryCooldownUntil = Date.now() + 30_000;
       logger.error('[MT5-Native] Error al iniciar sidecar de Python:', err?.message || err);
     } finally {
       this.isStarting = false;
@@ -76,19 +128,7 @@ class MT5NativeService {
   }
 
   async ping(): Promise<boolean> {
-    if (process.env.NODE_ENV === 'test') return false;
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 1500);
-      const res = await fetch(`${SIDECAR_URL}/status`, {
-        headers: this.authHeaders(),
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-      return res.ok;
-    } catch {
-      return false;
-    }
+    return (await this.probeSidecar()) === 'ok';
   }
 
   async getStatus(): Promise<{
@@ -178,6 +218,8 @@ class MT5NativeService {
     tp?: number;
     comment?: string;
     magic?: number;
+    orderType?: 'market' | 'limit';
+    price?: number;
   }): Promise<{
     success: boolean;
     ticket?: number | string;
@@ -235,17 +277,86 @@ class MT5NativeService {
     return data.data;
   }
 
-  async closePosition(ticket: number | string): Promise<{ success: boolean; error?: string }> {
+  async closePosition(
+    ticket: number | string,
+    volume?: number
+  ): Promise<{ success: boolean; partial?: boolean; volume?: number; error?: string }> {
     await this.ensureSidecar();
     try {
-      const res = await fetch(`${SIDECAR_URL}/positions/${ticket}`, {
+      const qs = volume && volume > 0 ? `?volume=${encodeURIComponent(String(volume))}` : '';
+      const res = await fetch(`${SIDECAR_URL}/positions/${ticket}${qs}`, {
         method: 'DELETE',
         headers: this.authHeaders(),
       });
       const data = (await res.json()) as any;
-      return { success: Boolean(data?.success), error: data?.error };
+      return {
+        success: Boolean(data?.success),
+        partial: Boolean(data?.data?.partial),
+        volume: data?.data?.volume,
+        error: data?.error,
+      };
     } catch (err: any) {
       return { success: false, error: err.message };
+    }
+  }
+
+  async modifyPosition(
+    ticket: number | string,
+    sl?: number | null,
+    tp?: number | null
+  ): Promise<{ success: boolean; sl?: number; tp?: number; error?: string }> {
+    await this.ensureSidecar();
+    try {
+      const res = await fetch(`${SIDECAR_URL}/positions/${ticket}`, {
+        method: 'PATCH',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ sl, tp }),
+      });
+      const data = (await res.json()) as any;
+      if (!res.ok || !data?.success) {
+        return { success: false, error: data?.error || 'No se pudo modificar SL/TP en MT5' };
+      }
+      return { success: true, sl: data?.data?.sl, tp: data?.data?.tp };
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  async getKlines(
+    symbol: string,
+    interval = '5m',
+    limit = 300
+  ): Promise<
+    Array<{
+      symbol: string;
+      interval: string;
+      openTime: number;
+      closeTime: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+      isFinal: boolean;
+    }>
+  > {
+    if (process.env.NODE_ENV === 'test') return [];
+    const alive = await this.ensureSidecar();
+    if (!alive) return [];
+    try {
+      const qs = new URLSearchParams({
+        symbol,
+        interval,
+        limit: String(Math.max(10, Math.min(4000, limit))),
+      });
+      const res = await fetch(`${SIDECAR_URL}/klines?${qs.toString()}`, {
+        headers: this.authHeaders(),
+      });
+      if (!res.ok) return [];
+      const data = (await res.json()) as any;
+      return Array.isArray(data?.data) ? data.data : [];
+    } catch {
+      return [];
     }
   }
 
@@ -264,3 +375,7 @@ class MT5NativeService {
 }
 
 export const mt5NativeService = new MT5NativeService();
+
+process.once('exit', () => {
+  mt5NativeService.stopSidecar();
+});

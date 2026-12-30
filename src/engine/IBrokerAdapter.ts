@@ -24,4 +24,13 @@ export interface IBrokerAdapter {
 
   /** Cierra una posición específica por su ticket/ID */
   closePosition(ticket: string | number): Promise<OrderResult>;
+
+  /** Cierre parcial de una posición abierta (volumen reducido) */
+  partialClosePosition?(ticket: string | number, volume: number): Promise<OrderResult>;
+
+  /** Modifica el Stop Loss y/o Take Profit de una posición abierta en el broker */
+  modifyPosition?(
+    ticket: string | number,
+    params: { sl?: number | null; tp?: number | null }
+  ): Promise<OrderResult>;
 }

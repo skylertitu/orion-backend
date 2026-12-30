@@ -67,5 +67,66 @@ describe('BacktestService with realistic fees and slippage', () => {
       expect(trade.pnlPct).toBeLessThan(trade.rawPnlPct);
       expect(trade.feePct).toBeCloseTo(0.25, 2); // 0.20% fee + 0.05% slippage
     }
+    expect(result.profitFactor).toBeGreaterThanOrEqual(0);
+    expect(result.avgDurationMin).toBeGreaterThan(0);
+    expect(result.bestHour).not.toBeNull();
+  });
+
+  it('aplica cronómetro máximo por operación (maxTradeDurationMin) y calcula duración y Profit Factor', async () => {
+    const candles: Array<[number, number, number, number, number, number]> = [];
+    const baseTime = Date.UTC(2026, 6, 14, 13, 0); // 08:00 EC
+
+    // 30 velas warmup estables en 100
+    for (let i = 0; i < 30; i++) {
+      candles.push([baseTime + i * 5 * 60_000, 100, 101, 99, 100, 100]);
+    }
+    // Vela 30 rompe máximo (price > highest_high) -> abre BUY en 104
+    candles.push([baseTime + 30 * 5 * 60_000, 100, 105, 100, 104, 150]);
+    // Siguientes 6 velas (30 minutos) suben suavemente a 107 sin tocar SL/TP -> cierra por cronómetro a los 15 min
+    for (let i = 1; i <= 6; i++) {
+      const p = 104 + i * 0.5;
+      candles.push([baseTime + (30 + i) * 5 * 60_000, p - 0.2, p + 0.3, p - 0.3, p, 100]);
+    }
+
+    (ccxtOps.ccxtFetchOhlcv as jest.Mock).mockResolvedValue(candles);
+
+    const result = await runBacktest({
+      broker: 'binance',
+      symbol: 'BTCUSDT',
+      interval: '5m',
+      limit: 100,
+      feeRate: 0,
+      slippagePct: 0,
+      config: {
+        type: 'indicator_combination',
+        broker: 'binance',
+        symbol: 'BTCUSDT',
+        interval: '5m',
+        quantity: 0.01,
+        direction: 'long',
+        logic: 'AND',
+        indicators: { structure: { period: 10 } },
+        entryConditions: [{ indicator: 'price', operator: '>', value: 'highest_high' }],
+        exitConditions: [],
+        timeFilter: {
+          timezone: 'America/Guayaquil',
+          maxTradeDurationMin: 15,
+        },
+        riskConfig: {
+          mode: 'pips',
+          pipSize: 1,
+          slPips: 20,
+          tpPips: 50,
+          dailyQuota: 1,
+        },
+      },
+    });
+
+    expect(result.trades).toHaveLength(1);
+    expect(result.trades[0].reason).toBe('cronometro_max_15m');
+    expect(result.trades[0].durationMin).toBe(15);
+    expect(result.avgDurationMin).toBe(15);
+    expect(result.profitFactor).toBeGreaterThan(0);
+    expect(result.bestHour).toBeTruthy();
   });
 });

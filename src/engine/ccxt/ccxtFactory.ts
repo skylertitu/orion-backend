@@ -1,5 +1,16 @@
-import ccxt, { type Exchange } from 'ccxt';
+import type { Exchange } from 'ccxt';
 import { BrokerAccountType, BrokerEnvironment } from '../../types';
+
+let cachedCcxt: typeof import('ccxt') | null = null;
+function loadCcxt(): typeof import('ccxt') {
+  if (!cachedCcxt) {
+    // Carga diferida: evita cargar +100 exchanges (~400 MB RAM) al arrancar el backend
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('ccxt');
+    cachedCcxt = mod?.default ?? mod;
+  }
+  return cachedCcxt!;
+}
 
 export type CcxtBrokerId = 'binance' | 'bybit';
 
@@ -42,6 +53,7 @@ export function createCcxtExchange(broker: CcxtBrokerId, options: CcxtExchangeOp
     },
   };
 
+  const ccxt = loadCcxt();
   let exchange: Exchange;
   if (broker === 'binance') {
     exchange = new ccxt.binance(common);

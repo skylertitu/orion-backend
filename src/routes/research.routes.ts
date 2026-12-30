@@ -35,7 +35,7 @@ router.post('/backtest', async (req: Request, res: Response) => {
     }
 
     const result = await runBacktest({
-      broker: body.broker === 'bybit' ? 'bybit' : 'binance',
+      broker: body.broker === 'mt5' ? 'mt5' : body.broker === 'bybit' ? 'bybit' : 'binance',
       symbol: String(body.symbol),
       interval: body.interval ? String(body.interval) : undefined,
       limit: body.limit != null ? Number(body.limit) : undefined,

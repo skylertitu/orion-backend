@@ -44,6 +44,7 @@ export class PositionReconciler {
           trades.find((t) => (t.raw as any)?.spreadLeg !== 'hedge') || trades[0];
         const hedge = trades.find((t) => (t.raw as any)?.spreadLeg === 'hedge');
 
+        const raw = (primary.raw || {}) as Record<string, any>;
         states.set(strategyId, {
           strategyId,
           inPosition: true,
@@ -59,6 +60,14 @@ export class PositionReconciler {
           pairTicket: hedge?.ticket || undefined,
           pairTradeId: hedge?.id,
           pairQuantity: hedge?.quantity != null ? Number(hedge.quantity) : undefined,
+          peakPrice: raw.peakPrice != null ? Number(raw.peakPrice) : undefined,
+          trailingSlPrice: raw.trailingSlPrice != null ? Number(raw.trailingSlPrice) : raw.sl != null ? Number(raw.sl) : undefined,
+          slPrice: raw.sl != null ? Number(raw.sl) : undefined,
+          tpPrice: raw.tp != null ? Number(raw.tp) : undefined,
+          tp1Hit: Boolean(raw.tp1Hit),
+          spikeCount: raw.spikeCount != null ? Number(raw.spikeCount) : undefined,
+          jcTag: raw.jcTag ? String(raw.jcTag) : undefined,
+          jcMeta: raw.jcMeta && typeof raw.jcMeta === 'object' ? raw.jcMeta : undefined,
         });
       }
 

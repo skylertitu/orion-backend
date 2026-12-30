@@ -642,7 +642,32 @@ class TradingEngine {
     sl?: number | null;
     tp?: number | null;
   }): Promise<{ success: boolean; error?: string; data?: any }> {
-    const { ticket, userId, brokerAccountId, sl, tp } = params;
+    const { brokerId, ticket, userId, brokerAccountId, sl, tp } = params;
+    const isSimulated = String(ticket).startsWith('SIMULATED-');
+
+    // Si es una posición real (no SIMULATED-*), enviar modificación real al broker (ej. MT5 TRADE_ACTION_SLTP)
+    if (!isSimulated) {
+      try {
+        const { adapter } = await accountResolver.resolveAdapter({
+          userId,
+          brokerAccountId,
+          brokerId,
+          requireActive: true,
+          allowVirtualDemo: false,
+        });
+        if (adapter.modifyPosition) {
+          const brokerRes = await adapter.modifyPosition(ticket, { sl, tp });
+          if (!brokerRes.success) {
+            return {
+              success: false,
+              error: brokerRes.error || `No se pudo modificar SL/TP en ${brokerId}`,
+            };
+          }
+        }
+      } catch (err: any) {
+        engineLogger.warn(`[modifyPosition] Error resolviendo adaptador real ${brokerId}: ${err?.message}`);
+      }
+    }
 
     const trade = await Trade.findOne({
       where: {
@@ -677,6 +702,62 @@ class TradingEngine {
       success: false,
       error: `No se encontró la posición activa con ticket ${ticket} para el usuario.`,
     };
+  }
+
+  async partialClosePosition(params: {
+    brokerId: BrokerId;
+    ticket: string | number;
+    volume: number;
+    userId: number;
+    brokerAccountId?: number;
+  }): Promise<{ success: boolean; error?: string }> {
+    const { brokerId, ticket, volume, userId, brokerAccountId } = params;
+    if (!Number.isFinite(volume) || volume <= 0) {
+      return { success: false, error: 'Volumen de cierre parcial inválido' };
+    }
+    const isSimulated = String(ticket).startsWith('SIMULATED-');
+
+    if (!isSimulated) {
+      try {
+        const { adapter } = await accountResolver.resolveAdapter({
+          userId,
+          brokerAccountId,
+          brokerId,
+          requireActive: true,
+          allowVirtualDemo: false,
+        });
+        const res = adapter.partialClosePosition
+          ? await adapter.partialClosePosition(ticket, volume)
+          : await adapter.closePosition(ticket);
+        if (!res.success) {
+          return { success: false, error: res.error || 'Fallo en cierre parcial en broker' };
+        }
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Error en cierre parcial' };
+      }
+    }
+
+    const trade = await Trade.findOne({
+      where: {
+        userId,
+        ticket: String(ticket),
+        status: 'open',
+        ...(brokerAccountId ? { brokerAccountId } : {}),
+      },
+    });
+    if (trade) {
+      const remaining = Math.max(0.000001, Number(((trade.quantity || 0) - volume).toFixed(6)));
+      const existingRaw = (trade.raw || {}) as Record<string, any>;
+      await trade.update({
+        quantity: remaining,
+        raw: {
+          ...existingRaw,
+          partialClosedVolume: (Number(existingRaw.partialClosedVolume) || 0) + volume,
+          partialClosedAt: new Date().toISOString(),
+        },
+      });
+    }
+    return { success: true };
   }
 
   async getPrice(

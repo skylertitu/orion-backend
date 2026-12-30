@@ -1,9 +1,17 @@
+import { Op } from 'sequelize';
 import { Strategy } from '../models';
 import { LUCY_INTEGRATION } from '../integrations/lucy/lucy.pending';
 import { getWorkerInstance } from '../engine/workerRegistry';
+import { isValidJcPreset, JC_PRESET_IDS } from '../engine/jcAcademy/jcAcademy.types';
 
 const ALLOWED_BROKERS = new Set(['binance', 'bybit', 'mt5']);
-const ALLOWED_TYPES = new Set(['indicator_combination', 'spread_zscore', 'lucy']);
+const ALLOWED_TYPES = new Set([
+  'indicator_combination',
+  'spread_zscore',
+  'lucy',
+  'jc_academy',
+  'thought_tree',
+]);
 
 export interface StrategyUpdateInput {
   name?: string;
@@ -31,9 +39,34 @@ export function validateStrategyConfig(config: Record<string, unknown> | null | 
 
   if (!partial || config.type !== undefined) {
     if (typeof config.type !== 'string' || !ALLOWED_TYPES.has(config.type)) {
-      const err: any = new Error('config.type debe ser indicator_combination, spread_zscore o lucy');
+      const err: any = new Error(
+        'config.type debe ser indicator_combination, spread_zscore, lucy, jc_academy o thought_tree'
+      );
       err.status = 400;
       throw err;
+    }
+  }
+
+  if (config.type === 'jc_academy' && !partial) {
+    if (!isValidJcPreset(config.jcPreset)) {
+      const err: any = new Error(`config.jcPreset inválido. Valores permitidos: ${JC_PRESET_IDS.join(', ')}`);
+      err.status = 400;
+      throw err;
+    }
+  }
+
+  if (config.subStrategies !== undefined) {
+    if (!Array.isArray(config.subStrategies)) {
+      const err: any = new Error('config.subStrategies debe ser un arreglo');
+      err.status = 400;
+      throw err;
+    }
+    for (const ref of config.subStrategies) {
+      if (!ref || typeof ref !== 'object' || !Number.isInteger(Number((ref as any).strategyId)) || Number((ref as any).strategyId) <= 0) {
+        const err: any = new Error('Cada elemento en config.subStrategies debe incluir un strategyId válido');
+        err.status = 400;
+        throw err;
+      }
     }
   }
 
@@ -67,6 +100,35 @@ export function validateStrategyConfig(config: Record<string, unknown> | null | 
 }
 
 export class StrategyService {
+  private async assertOwnedSubStrategies(
+    userId: number,
+    config: Record<string, unknown>,
+    selfId?: number
+  ): Promise<void> {
+    const raw = config.subStrategies;
+    if (!Array.isArray(raw) || raw.length === 0) return;
+
+    const ids = Array.from(new Set(raw.map((r: any) => Number(r.strategyId))));
+    if (selfId && ids.includes(selfId)) {
+      const err: any = new Error('Una estrategia no puede incluirse a sí misma dentro de su árbol');
+      err.status = 400;
+      throw err;
+    }
+
+    const owned = await Strategy.findAll({
+      where: {
+        id: { [Op.in]: ids },
+        userId,
+      },
+      attributes: ['id'],
+    });
+    if (owned.length !== ids.length) {
+      const err: any = new Error('Solo puedes combinar estrategias que pertenezcan a tu propia cuenta');
+      err.status = 403;
+      throw err;
+    }
+  }
+
   async createStrategy(userId: number, name: string, description: string, config: object) {
     if (!name?.trim()) {
       const err: any = new Error('El nombre es obligatorio');
@@ -77,6 +139,7 @@ export class StrategyService {
     if (cfg.timeFilter === null) delete cfg.timeFilter;
     if (cfg.brokerAccountId === null) delete cfg.brokerAccountId;
     validateStrategyConfig(cfg, false);
+    await this.assertOwnedSubStrategies(userId, cfg);
     return Strategy.create({
       userId,
       name: name.trim(),
@@ -113,6 +176,7 @@ export class StrategyService {
       if (input.config.timeFilter === null) delete merged.timeFilter;
       if (input.config.brokerAccountId === null) delete merged.brokerAccountId;
       validateStrategyConfig(merged, false);
+      await this.assertOwnedSubStrategies(userId, merged, strategy.id);
       strategy.config = merged;
     }
     if (input.isActive !== undefined) {

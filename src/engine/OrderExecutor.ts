@@ -37,7 +37,14 @@ export class OrderExecutor {
     price: number,
     states: Map<number, StrategyState>,
     errors: string[],
-    fromLucy = false
+    fromLucy = false,
+    overrides?: {
+      slPrice?: number;
+      tpPrice?: number;
+      comment?: string;
+      orderType?: 'market' | 'limit';
+      entryPrice?: number;
+    }
   ): Promise<void> {
     const state = states.get(strategy.id);
     if (state?.inPosition) return;
@@ -78,23 +85,27 @@ export class OrderExecutor {
 
     const clientOrderId = `orion_st${strategy.id}_u${strategy.userId}_${Date.now()}`;
     const slPrice =
-      config.stop_loss_pct && config.stop_loss_pct > 0 && price > 0
-        ? Number(
-            (side === 'buy'
-              ? price * (1 - config.stop_loss_pct / 100)
-              : price * (1 + config.stop_loss_pct / 100)
-            ).toFixed(price >= 10 ? 4 : 8)
-          )
-        : undefined;
+      overrides?.slPrice && overrides.slPrice > 0
+        ? overrides.slPrice
+        : config.stop_loss_pct && config.stop_loss_pct > 0 && price > 0
+          ? Number(
+              (side === 'buy'
+                ? price * (1 - config.stop_loss_pct / 100)
+                : price * (1 + config.stop_loss_pct / 100)
+              ).toFixed(price >= 10 ? 4 : 8)
+            )
+          : undefined;
     const tpPrice =
-      config.take_profit_pct && config.take_profit_pct > 0 && price > 0
-        ? Number(
-            (side === 'buy'
-              ? price * (1 + config.take_profit_pct / 100)
-              : price * (1 - config.take_profit_pct / 100)
-            ).toFixed(price >= 10 ? 4 : 8)
-          )
-        : undefined;
+      overrides?.tpPrice && overrides.tpPrice > 0
+        ? overrides.tpPrice
+        : config.take_profit_pct && config.take_profit_pct > 0 && price > 0
+          ? Number(
+              (side === 'buy'
+                ? price * (1 + config.take_profit_pct / 100)
+                : price * (1 - config.take_profit_pct / 100)
+              ).toFixed(price >= 10 ? 4 : 8)
+            )
+          : undefined;
 
     const order: UnifiedOrder = {
       broker: config.broker as BrokerId,
@@ -103,6 +114,9 @@ export class OrderExecutor {
       quantity: config.quantity,
       sl: slPrice,
       tp: tpPrice,
+      comment: overrides?.comment,
+      orderType: overrides?.orderType,
+      limitPrice: overrides?.entryPrice,
       userId: strategy.userId,
       brokerAccountId: config.brokerAccountId,
       clientOrderId,

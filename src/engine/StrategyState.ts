@@ -13,6 +13,15 @@ export interface StrategyState {
   pairTicket?: string | number;
   pairTradeId?: number;
   pairQuantity?: number;
+  /** Seguimiento dinámico para estrategias JC Academy (Candado Oro / Piso US30 / Spikes / US100) */
+  peakPrice?: number;
+  trailingSlPrice?: number;
+  slPrice?: number;
+  tpPrice?: number;
+  tp1Hit?: boolean;
+  spikeCount?: number;
+  jcTag?: string;
+  jcMeta?: Record<string, unknown>;
 }
 
 export interface WorkerStatus {
